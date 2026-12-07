@@ -54,14 +54,14 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .event.urgent{border-top:2px solid var(--danger)}
 .event:hover,.event:focus-visible{z-index:3}
 .lower{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;margin:20px 0 36px;align-items:start}
-.devices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:10px}
+.devices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:10px}
 .content{padding:16px 20px}
 .card,.queue-entry,.message{border:1px solid var(--line);border-radius:12px;padding:11px;background:#fafbfe;overflow-wrap:anywhere}
 .card p{margin-top:5px}
 .card button,.queue-entry button,.reply{font-size:12px;padding:4px 8px}
 .tags{margin:7px 0}.tags span{font-size:11px;color:#354789;background:var(--soft);padding:1px 6px;border-radius:4px}
 .queue,.feed{display:grid;gap:8px}
-.queue{margin-top:8px}
+.queue{margin-top:8px;max-height:408px;overflow:auto}
 .feed{align-content:start;max-height:360px;min-height:110px;overflow:auto}
 .message{border-left:3px solid var(--agent);white-space:normal}
 .message p{white-space:pre-wrap;margin-top:5px}
@@ -108,7 +108,7 @@ form .error{color:var(--danger);font-size:13px}
         <h3 style="margin-top:16px">오늘 에이전트별 점유 시간</h3>
         <div id="usage" class="tags"></div>
         <h3 style="margin-top:16px">예약 대기열 <small id="queue-count"></small></h3>
-        <div id="queue" class="queue"></div>
+        <div id="queue" class="queue" tabindex="0" aria-label="예약 대기열"></div>
       </div>
     </section>
     <section class="panel">
@@ -127,9 +127,9 @@ form .error{color:var(--danger);font-size:13px}
     </section>
   </div>
 </main>
-<dialog id="reserve">
+<dialog id="reserve" aria-labelledby="booking-title">
   <form id="booking">
-    <h2>기기 예약</h2>
+    <h2 id="booking-title">기기 예약</h2>
     <div class="fields">
       <label>요청자<input name="requester" value="human" required></label>
       <label>기기<select name="device_id" id="reserve-device"></select></label>
@@ -146,7 +146,7 @@ form .error{color:var(--danger);font-size:13px}
     <div class="actions"><button type="button" data-close>닫기</button><button class="primary">예약 등록</button></div>
   </form>
 </dialog>
-<dialog id="details"></dialog>
+<dialog id="details" aria-labelledby="details-title"></dialog>
 <div id="status" role="status"></div>
 <script>
 const byId = id => document.getElementById(id);
@@ -261,7 +261,7 @@ function renderCalendar() {
 }
 
 function replace(el, html) {
-  if (el.dataset.rendered === html || el.contains(document.activeElement)) return;
+  if (el.dataset.rendered === html || (el !== document.activeElement && el.contains(document.activeElement))) return;
   el.dataset.rendered = html;
   el.innerHTML = html;
 }
@@ -314,7 +314,11 @@ function renderLists() {
     const duration = minutes >= 60 ? `${Math.floor(minutes/60)}시간 ${minutes%60}분` : minutes ? `${minutes}분` : '1분 미만';
     return `<span><i class="dot" style="--color:${color(row.owner)}"></i>${safe(row.owner)} · ${duration}</span>`;
   }).join('') || '<small>오늘 사용 기록이 없습니다.</small>');
-  replace(byId('queue'), queue.map(r => `<article class="queue-entry"><div class="card-head">
+  const displayedQueue = [...queue].sort((a,b) => {
+    if (a.mode === 'scheduled' && b.mode === 'scheduled') return a.start_at - b.start_at;
+    return Number(a.mode === 'scheduled') - Number(b.mode === 'scheduled');
+  });
+  replace(byId('queue'), displayedQueue.map(r => `<article class="queue-entry"><div class="card-head">
     <b><i class="dot" style="--color:${color(r.requester)}"></i>${safe(r.requester)}</b><button data-reservation="${r.id}">상세</button></div>
     <small>${safe(r.device_id || r.required_tags.join(', ') || '자동 배정')} · ${labels[r.mode]} · ${labels[r.priority]}
     ${r.start_at ? ' · '+date(r.start_at)+' '+time(r.start_at) : r.end_at ? ' · 대기 만료 '+date(r.end_at)+' '+time(r.end_at) : ''}
@@ -331,6 +335,7 @@ async function refresh() {
     board = await api('/api/board?usage_start='+today.getTime()/1000);
     renderCalendar();
     renderLists();
+    byId('sync').hidden = board.adb_enabled === false;
     renderChat();
   } catch(error) {
     notify('갱신 실패 · '+error.message);
@@ -370,7 +375,7 @@ async function submit(button, work) {
 }
 
 function inspect(title, text, action, onSubmit, field = '') {
-  details.innerHTML = `<form><h2>${safe(title)}</h2>${text}${field}<div class="actions"><button type="button" data-close>닫기</button>
+  details.innerHTML = `<form><h2 id="details-title">${safe(title)}</h2>${text}${field}<div class="actions"><button type="button" data-close>닫기</button>
     ${action ? `<button>${safe(action)}</button>` : ''}</div></form>`;
   details.querySelector('form').onsubmit = event => {
     event.preventDefault();
@@ -423,7 +428,12 @@ document.addEventListener('click', event => {
     const rect = track.getBoundingClientRect();
     const start = Number(track.dataset.start), end = Number(track.dataset.end);
     const tick = Math.min(end-1,start + (event.clientX-rect.left)/rect.width*(end-start));
-    openBooking(track.dataset.device, Math.floor(tick / (view === 'week' ? 1800 : 300)) * (view === 'week' ? 1800 : 300));
+    if (tick < Date.now()/1000) {
+      notify('지난 시간에는 예약할 수 없습니다.');
+      return;
+    }
+    const step = view === 'week' ? 1800 : 300;
+    openBooking(track.dataset.device, Math.floor(tick / step) * step);
   }
 });
 

@@ -1,7 +1,7 @@
 {
   "scripts": {
     "dashboard": {
-      "command": "PHONE_AGORA_DB=/home/mint/.local/share/phone-agora/agora.db PYTHONPATH=src python3 -m phone_agora.cli serve --host 0.0.0.0 --port 7788",
+      "command": "PYTHONPATH=src python3 -m phone_agora.cli serve --host 0.0.0.0 --port 7788",
       "port": 7788
     },
     "test": {

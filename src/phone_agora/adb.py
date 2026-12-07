@@ -63,7 +63,7 @@ def probe_device_health(serial: str, timeout: float = 4.0) -> dict[str, Any]:
     """Read battery level, temperature (C), and screen wake state for a serial."""
     health: dict[str, Any] = {"adb_online": False}
     code, state_out = _run_adb(["-s", serial, "get-state"], timeout=timeout)
-    if code != 0 or "device" not in state_out:
+    if code != 0 or state_out.strip() != "device":
         return health
     health["adb_online"] = True
 
@@ -78,7 +78,7 @@ def probe_device_health(serial: str, timeout: float = 4.0) -> dict[str, Any]:
         if tmp:
             health["temp_c"] = round(int(tmp.group(1)) / 10.0, 1)
         if ac or usb:
-            health["charging"] = (ac and ac.group(1) == "true") or (usb and usb.group(1) == "true")
+            health["charging"] = any(match is not None and match.group(1) == "true" for match in (ac, usb))
 
     p_code, p_out = _run_adb(["-s", serial, "shell", "dumpsys", "power"], timeout=timeout)
     if p_code == 0:

@@ -55,7 +55,9 @@ class DashboardAdb:
                 break
 
 
-def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    store: AgoraStore, adb: DashboardAdb | None = None, *, enable_adb: bool = True,
+) -> type[BaseHTTPRequestHandler]:
     adb = adb or DashboardAdb(store)
     dashboard = files("phone_agora").joinpath("dashboard.html")
 
@@ -101,7 +103,7 @@ def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[Bas
                 except ValueError:
                     self._send_json({"ok": False, "reason": "invalid_usage_start"}, HTTPStatus.BAD_REQUEST)
                     return
-                self._send_json(store.get_board(usage_start=usage_start))
+                self._send_json({**store.get_board(usage_start=usage_start), "adb_enabled": enable_adb})
                 return
             if path == "/api/devices":
                 self._send_json({"devices": store.list_devices()})
@@ -225,6 +227,9 @@ def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[Bas
                 return
 
             if path == "/api/sync-adb":
+                if not enable_adb:
+                    self._send_json({"ok": False, "reason": "adb_disabled"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
                 synced = adb.refresh(register=True)
                 self._send_json({"ok": True, "synced_count": len(synced), "devices": synced})
                 return
@@ -247,11 +252,13 @@ def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[Bas
 
 def serve_http(
     store: AgoraStore, host: str = "127.0.0.1", port: int = 7788, worker: ReservationWorker | None = None,
+    *, enable_adb: bool = True,
 ) -> None:
     adb = DashboardAdb(store)
-    server = ThreadingHTTPServer((host, port), make_handler(store, adb))
+    server = ThreadingHTTPServer((host, port), make_handler(store, adb, enable_adb=enable_adb))
     stop = threading.Event()
-    threading.Thread(target=adb.run, args=(stop,), daemon=True, name="adb-health").start()
+    if enable_adb:
+        threading.Thread(target=adb.run, args=(stop,), daemon=True, name="adb-health").start()
     threading.Thread(target=(worker or ReservationWorker(store)).run, args=(stop,),
                      daemon=True, name="reservations").start()
     print(f"phone-agora dashboard listening on http://{host}:{port}", flush=True)

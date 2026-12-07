@@ -24,18 +24,18 @@ class PhoneAgoraTests(unittest.TestCase):
         self.db_path = Path(self.tmp.name) / "agora.db"
         self.store = AgoraStore(self.db_path)
         self.store.register_device(
-            serial="100.83.92.8:5555",
+            serial="192.0.2.10:5555",
             device_id="phone-main",
             label="Galaxy S10",
             kind="phone",
-            tags=["kakao", "carrot", "insta:sy_jang11"],
+            tags=["kakao", "carrot", "social:staging"],
         )
         self.store.register_device(
-            serial="100.125.97.36:5555",
+            serial="192.0.2.11:5555",
             device_id="tablet-1",
             label="Tab S9",
             kind="tablet",
-            tags=["insta:wiek.da", "insta:jb_ejjdk"],
+            tags=["social:qa", "landscape"],
         )
 
     def tearDown(self) -> None:
@@ -74,14 +74,14 @@ class PhoneAgoraTests(unittest.TestCase):
         r1 = self.store.claim_device(
             owner="insta-worker",
             purpose="Comment on post",
-            required_tags=["insta:wiek.da"],
+            required_tags=["social:qa"],
             pid=999999,  # non-existent PID should auto-expire on next check
         )
         self.assertTrue(r1["ok"])
         self.assertEqual(r1["device"]["id"], "tablet-1")
 
         # Next check detects dead PID and frees device automatically
-        r2 = self.store.claim_device(owner="another-worker", purpose="Follow", required_tags=["insta:wiek.da"])
+        r2 = self.store.claim_device(owner="another-worker", purpose="Follow", required_tags=["social:qa"])
         self.assertTrue(r2["ok"])
         self.assertEqual(r2["device"]["id"], "tablet-1")
 

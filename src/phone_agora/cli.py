@@ -224,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_serve = sub.add_parser("serve", help="Run Web Dashboard & REST API server")
     sp_serve.add_argument("--host", default="127.0.0.1")
     sp_serve.add_argument("--port", type=int, default=7788)
+    sp_serve.add_argument("--no-adb", action="store_true", help="Disable ADB polling and sync")
     sub.add_parser("worker", help="Run reservation expiry and ready notifications without the dashboard")
 
     sub.add_parser("mcp", help="Run MCP (Model Context Protocol) stdio server")
@@ -379,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
             store, os.environ.get("PHONE_AGORA_READY_WEBHOOK"), os.environ.get("PHONE_AGORA_WEBHOOK_TOKEN"),
         )
         if args.cmd == "serve":
-            serve_http(store, host=args.host, port=args.port, worker=worker)
+            serve_http(store, host=args.host, port=args.port, worker=worker, enable_adb=not args.no_adb)
         else:
             try:
                 worker.run(Event())

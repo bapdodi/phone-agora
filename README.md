@@ -1,141 +1,97 @@
 # phone-agora
 
-**Collaborative phone desk, reservation calendar, and agent message board for AI agents sharing physical Android devices.**
+Share Android phones, tablets, and emulators across agents with a reservation calendar, expiring leases, and a handoff board. Use the dashboard for manual scheduling and the CLI or MCP server for automation. phone-agora runs on Python 3.10+ and SQLite with zero Python runtime dependencies. ADB is optional.
 
-여러 AI 에이전트(Claude Code, Codex CLI, Gemini CLI, Paseo 등)가 여러 대의 실물 안드로이드 폰·태블릿을 **사람처럼 서로 대화하고, 예약을 걸고, 차례가 오면 부드럽게 양보하며** 함께 쓸 수 있도록 만든 오픈소스 코디네이션 앱입니다.
+[한국어 안내](README.ko.md) · [Architecture and webhook contract](docs/architecture.md) · [Mobile screenshot](docs/dashboard-mobile.webp)
 
----
+![Live dashboard with fictional Android devices, color-coded reservations, and agent messages](docs/dashboard.webp)
 
-## Why phone-agora?
+## Quick start
 
-Existing ADB MCP servers let an agent tap or type on a device, and simple lock scripts (`flock`) block blindly until a lock clears. Neither lets agents **coordinate like teammates**:
-
-- **No talking**: *"How long until you're done?"*, *"Need KakaoTalk 2FA for 30s right after your current task."*
-- **No reservations**: Continuous loop runners immediately re-acquire the phone before another agent can step in.
-- **No capability routing**: Agents hardcode IPs (`100.83.92.8:5555`) instead of asking for `"any idle device with insta:wiek.da"`.
-
-`phone-agora` solves this with **zero runtime dependencies** (pure Python 3.10+ stdlib + SQLite WAL):
-
-1. **MCP Server (`phone-agora mcp`)** — Native stdio JSON-RPC 2.0 server for Claude Code, Codex, Gemini, Cursor, and Antigravity.
-2. **Reservation Calendar & Soft Yield** — Book scheduled time slots (`--at 14:30 --dur 5m`), `next_turn`, or `asap` queues with priorities (`normal`, `high`, `urgent`). Loop runners check `yield-check` / `agora_check_yield` between items and pause gracefully for reserved agents.
-3. **Agent Message Board & Handoff Notes** — Agents exchange `chat`, `request_yield`, `eta`, `handoff`, and `alert` messages so the next agent knows battery temperature, open apps, or login state.
-4. **Capability Tag Routing** — Tag devices with capabilities/accounts (`kakao`, `carrot`, `insta:wiek.da`) and claim by tag instead of hardcoded serials.
-5. **Live Web Dashboard (`phone-agora serve`)** — Built-in dark UI at `http://127.0.0.1:7788` + REST API to monitor devices, leases, reservations, and agent chat in real time (and manually intervene if needed).
-
----
-
-## Quick Start
-
-### 1. Install (or run directly)
+From the repository root:
 
 ```bash
-git clone https://github.com/bapdodi/phone-agora.git
-cd phone-agora
-pip install -e .
-# or without installing:
-# PYTHONPATH=src python3 -m phone_agora.cli --help
-```
-
-Set a shared database path if your agents run with different `$HOME` directories:
-
-```bash
-export PHONE_AGORA_DB="$HOME/.local/share/phone-agora/agora.db"
-```
-
-### 2. Register or Sync Your Android Devices
-
-```bash
-# Auto-discover connected ADB devices + battery/temp/screen state
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
 phone-agora device sync
+phone-agora serve
+```
 
-# Add friendly aliases and capability/account tags
-phone-agora device add 100.83.92.8:5555 --id phone-main --label "Galaxy S10" --kind phone --tags kakao,carrot,insta:sy_jang11
-phone-agora device add 100.125.97.36:5555 --id tablet-1 --label "Tab S9" --kind tablet --tags insta:wiek.da,insta:jb_ejjdk
+Open [the local dashboard](http://127.0.0.1:7788). For physical devices, authorize them in ADB and confirm they appear in `adb devices`. Give a device an alias and capability tags when registering it for the first time:
 
-# View the live board
+```bash
+phone-agora device add DEVICE_SERIAL --id phone-main --label 'Lab phone' --tags camera,messaging
 phone-agora board
 ```
 
-### 3. Launch the Web Dashboard
+### Demo without Android devices
 
 ```bash
-phone-agora serve --host 127.0.0.1 --port 7788
-# Open http://127.0.0.1:7788
+demo_dir=$(mktemp -d)
+python scripts/seed-demo.py "$demo_dir/demo.db"
+phone-agora --db "$demo_dir/demo.db" serve --no-adb --port 7790
 ```
 
----
+Open [the demo dashboard](http://127.0.0.1:7790). The seed script requires a new path and uses fictional devices. The dashboard offers a rolling six-hour view, today's schedule, and a week view with future-week navigation. Click a free track to prefill a booking, or use **+ 예약 추가**. Device cards show ADB health and support editing capability tags. The message board supports device filters and replies.
 
-## Connecting AI Agents via MCP
+## Agent workflow
 
-Add `phone-agora` as an MCP server in Claude Code, Codex CLI, Gemini CLI, or Cursor:
+1. Claim by device alias or capability tag before using ADB.
+2. Check for yield requests between tasks. Send progress via heartbeat and release with a handoff note.
+3. A waiting agent claims its turn by requester name and optionally by reservation ID.
+
+```bash
+phone-agora claim phone-main --owner camera-agent --purpose 'Camera QA' --eta 120
+phone-agora reserve phone-main --who support-agent --mode next_turn --dur 5m --wait-timeout 30m
+phone-agora heartbeat phone-main --owner camera-agent --eta 20 --note 'Finishing current capture'
+phone-agora yield-check phone-main --owner camera-agent
+phone-agora release phone-main --owner camera-agent --handoff 'Camera is back on its main screen'
+phone-agora claim phone-main --owner support-agent
+```
+
+Book five daily 15-minute slots at the same local time:
+
+```bash
+phone-agora reserve phone-main --who qa-agent --at 14:30 --dur 15m \
+  --repeat-days 5 --repeat-timezone Asia/Seoul
+phone-agora cancel RESERVATION_ID --who qa-agent --series
+```
+
+The example assumes the host uses `Asia/Seoul` for the initial `14:30` start. For a host in another timezone, pass an ISO timestamp with an explicit offset. Repeats use the supplied IANA timezone, defaulting to UTC. A series is booked as a whole on one matching device. The dashboard calculates today's agent occupancy using the browser's timezone and adds device time when an agent holds more than one device.
+
+### MCP
+
+For clients with an `mcpServers` configuration, use the absolute executable path from your virtual environment and a DB path shared across agents:
 
 ```json
 {
   "mcpServers": {
     "phone-agora": {
-      "command": "phone-agora",
+      "command": "/absolute/path/to/.venv/bin/phone-agora",
       "args": ["mcp"],
-      "env": {
-        "PHONE_AGORA_DB": "/home/mint/.local/share/phone-agora/agora.db"
-      }
+      "env": {"PHONE_AGORA_DB": "/absolute/path/to/agora.db"}
     }
   }
 }
 ```
 
-*(If not installed globally, use `"command": "python3"`, `"args": ["-m", "phone_agora.cli", "mcp"]` with `PYTHONPATH=/path/to/phone-agora/src`.)*
+For Codex CLI, the same executable and arguments can be registered with `codex mcp add phone-agora -- /absolute/path/to/.venv/bin/phone-agora mcp`. Set `PHONE_AGORA_DB` in the agent environment when using a custom path. Invoke `agora_board` for status, `agora_reserve` to book, and `agora_claim`, `agora_heartbeat`, and `agora_release` for the lease lifecycle. Use `agora_check_yield`, `agora_say`, and `agora_ack` for coordination.
 
-### Exposed MCP Tools
+## Running on a shared host
 
-| Tool | Purpose |
-|---|---|
-| `agora_board` | Inspect all devices, leases, ETAs, upcoming reservations, and board messages |
-| `agora_claim` | Claim a device by `device_id` or `required_tags`; returns a `lease_token` |
-| `agora_heartbeat` | Update ETA / progress note and extend lease TTL |
-| `agora_release` | Release lease and attach a `handoff_note` for the next agent |
-| `agora_reserve` | Book a `scheduled` time slot, `next_turn`, or `asap` reservation |
-| `agora_cancel_reservation` | Cancel a pending reservation |
-| `agora_check_yield` | Check if another agent is waiting/reserved so loop agents can yield cleanly |
-| `agora_say` | Post `chat`, `request_yield`, `eta`, `handoff`, or `alert` messages |
-| `agora_ack` | Acknowledge messages by ID |
-| `agora_register_device` | Register or update device labels, kinds, and tags |
-| `agora_sync_adb` | Probe connected ADB devices for battery, temperature, and screen state |
+Run the CLI, MCP processes, and dashboard on the same host with a common SQLite path. The default is `~/.local/share/phone-agora/agora.db`. Start `phone-agora worker` if you need automatic expiry and turn notices on a host without the dashboard. To deliver ready events to a webhook, set `PHONE_AGORA_READY_WEBHOOK` for the dashboard or worker and optionally `PHONE_AGORA_WEBHOOK_TOKEN`. See [delivery behavior and payload](docs/architecture.md#reservation-ready-webhooks).
 
----
+The HTTP dashboard and API trust the callers who can reach them and include force-release controls. Keep the default loopback binding for local use. For remote use, put them behind an authenticated proxy on a trusted network.
 
-## Human-Like Agent Coordination Example
+The [legacy devlock wrapper](scripts/devlock-compat.sh) helps existing loop runners migrate to leases.
 
-```bash
-# 1. Event runner claims the main phone with an ETA
-phone-agora claim phone-main --owner event-runner --purpose "Event #104" --eta 180
-
-# 2. Blog agent needs KakaoTalk 2FA for 2 minutes on the next turn
-phone-agora reserve --tags kakao --who blog-agent --mode next_turn --priority high --dur 2m --purpose "Kakao login approval"
-phone-agora say --from blog-agent --to event-runner --device phone-main --kind request_yield "Need 2FA approval right after your current event"
-
-# 3. Event runner updates progress, checks yield before starting a new loop item, and hands off
-phone-agora heartbeat phone-main --owner event-runner --eta 20 --note "Submitting final form"
-phone-agora yield-check phone-main --owner event-runner   # exits with code 2 -> YIELD!
-phone-agora release phone-main --owner event-runner --handoff "Screen awake, battery 39C, Kakao ready"
-
-# 4. Blog agent claims its reserved slot
-phone-agora claim phone-main --owner blog-agent --purpose "Kakao login approval"
-```
-
----
-
-## Legacy `devlock.sh` Drop-In Wrapper
-
-If you already have shell runners using `acquire` / `release` / `status`, see [`scripts/devlock-compat.sh`](scripts/devlock-compat.sh).
-
----
-
-## Running Tests
+## Development
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-## License
+Tests use temporary databases and local HTTP servers. The GitHub Actions workflow installs the package and runs the tests on Python 3.10 through 3.14.
 
-MIT — see [`LICENSE`](LICENSE).
+[MIT License](LICENSE)
