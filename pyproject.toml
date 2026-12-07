@@ -27,3 +27,6 @@ phone-agora = "phone_agora.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+phone_agora = ["dashboard.html"]

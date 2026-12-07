@@ -350,6 +350,18 @@ class AgoraStore:
             assert updated is not None
             return self._row_to_device(updated)
 
+    def set_device_tags(self, device_ref: str, tags: list[str]) -> bool:
+        """Update tags independently of concurrent health and registration changes."""
+        with self._tx(write=True) as conn:
+            row = self._resolve_device_row(conn, device_ref)
+            if not row:
+                return False
+            conn.execute(
+                "UPDATE devices SET tags_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(tags, ensure_ascii=False), time.time(), row["id"]),
+            )
+            return True
+
     def list_devices(self) -> list[dict[str, Any]]:
         with self._tx(write=False) as conn:
             rows = conn.execute("SELECT * FROM devices ORDER BY id ASC").fetchall()
@@ -590,6 +602,7 @@ class AgoraStore:
         handoff_note: str = "",
         token: str | None = None,
         force: bool = False,
+        lease_id: int | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         with self._tx(write=True) as conn:
@@ -609,6 +622,8 @@ class AgoraStore:
                 ).fetchone()
             if not lease:
                 return {"ok": False, "reason": "no_active_lease"}
+            if lease_id is not None and lease["id"] != lease_id:
+                return {"ok": False, "reason": "lease_changed"}
             if not force and token and lease["token"] != token:
                 return {"ok": False, "reason": "invalid_token"}
 
@@ -908,7 +923,7 @@ class AgoraStore:
                 (max(1, min(200, int(message_limit))),),
             ).fetchall()
 
-            window_start = now - 86400
+            window_start = now - 7 * 86400
             timeline_rows = conn.execute(
                 """
                 SELECT * FROM leases

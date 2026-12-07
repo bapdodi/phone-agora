@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>phone-agora · 공유 기기 시간표</title>
+<style>
+:root{color-scheme:light;--ink:#20283a;--muted:#586578;--line:#dce3ed;--paper:#fff;--accent:#344cc5;--soft:#edf0ff;--success:#126850;--danger:#b42a45;font:15px/1.5 "Pretendard","Inter",system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:#f3f5fa}
+main,.mast{max-width:1480px;margin:auto;padding-inline:clamp(14px,3.4vw,52px)}
+.mast{display:flex;align-items:center;gap:12px;padding-block:22px}
+.mark{width:38px;height:38px;border-radius:11px;background:var(--accent);color:white;display:grid;place-items:center;font-weight:800}
+.mast strong{font-size:18px;letter-spacing:-.035em}
+.mast small{display:block;color:var(--muted)}
+h1,h2,h3,p{margin:0} h1{font-size:clamp(28px,4vw,40px);line-height:1.15;letter-spacing:-.055em} h2{font-size:19px;letter-spacing:-.035em} h3{font-size:15px}
+small,.muted{color:var(--muted);font-size:13px}
+.intro,.bar,.panel-head,.card-head,.chat-head,.actions{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.intro{margin:12px 0 22px}
+.stats,.controls,.legend,.tags{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.stats span,.pill{border-radius:999px;border:1px solid var(--line);padding:4px 10px;background:var(--paper);font-size:13px}
+.panel{background:var(--paper);border:1px solid var(--line);border-radius:18px;box-shadow:0 4px 16px #26365a09;min-width:0;overflow:hidden}
+.bar,.panel-head{padding:16px 20px;border-bottom:1px solid var(--line)}
+.range{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+button,input,select,textarea{font:inherit;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-width:0}
+button{cursor:pointer;font-weight:650}
+button:hover{border-color:var(--accent);color:var(--accent)}
+button:disabled{opacity:.45;cursor:default}
+button.primary{background:var(--accent);color:white;border-color:var(--accent)}
+button.danger{color:var(--danger)}
+button[aria-pressed="true"]{background:var(--soft);border-color:#c5cef9;color:#293eac}
+button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.legend{padding:11px 20px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}
+.legend b{font-weight:600;color:var(--ink)}
+.key,.dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px;background:var(--color,#324cc5)}
+.calendar{overflow:auto;max-height:540px;scrollbar-color:#b1bdd4 transparent}
+.grid{min-width:830px}
+.grid.week{min-width:1040px}
+.cal-row{display:grid;grid-template-columns:clamp(130px,17vw,200px) minmax(0,1fr);border-bottom:1px solid var(--line)}
+.cal-row:last-child{border-bottom:0}
+.axis-row{position:sticky;top:0;z-index:4;background:#f8faff}
+.device-label{position:sticky;left:0;z-index:2;background:#fff;padding:10px 12px;border-right:1px solid var(--line);overflow-wrap:anywhere}
+.axis-row .device-label{background:inherit}
+.axis,.track{position:relative;min-height:42px}
+.tick{position:absolute;top:10px;padding-left:6px;font-size:12px;color:var(--muted);white-space:nowrap;pointer-events:none}
+.grid-line,.now{position:absolute;inset-block:0;width:1px;background:var(--line);pointer-events:none}
+.now{background:#c6264f;width:2px;z-index:1}
+.track{min-height:var(--height,52px);cursor:crosshair}
+.track:hover{background:#f7f8ff}
+.weekend{position:absolute;inset-block:0;background:#eef2fb80;pointer-events:none}
+.event{position:absolute;top:var(--top);height:30px;min-width:4px;border-radius:6px;border:1px solid color-mix(in srgb,var(--agent),white 55%);border-left:3px solid var(--agent);padding:3px 5px;background:color-mix(in srgb,var(--agent),white 90%);text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--ink)}
+.event.active{background:color-mix(in srgb,var(--agent),white 74%)}
+.event.past{opacity:.74}
+.event.urgent{border-top:2px solid var(--danger)}
+.event:hover,.event:focus-visible{z-index:3}
+.lower{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;margin:20px 0 36px;align-items:start}
+.devices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:10px}
+.content{padding:16px 20px}
+.card,.queue-entry,.message{border:1px solid var(--line);border-radius:12px;padding:11px;background:#fafbfe;overflow-wrap:anywhere}
+.card p{margin-top:5px}
+.card button,.queue-entry button,.reply{font-size:12px;padding:4px 8px}
+.tags{margin:7px 0}.tags span{font-size:11px;color:#354789;background:var(--soft);padding:1px 6px;border-radius:4px}
+.queue,.feed{display:grid;gap:8px}
+.queue{margin-top:8px}
+.feed{align-content:start;max-height:360px;min-height:110px;overflow:auto}
+.message{border-left:3px solid var(--agent);white-space:normal}
+.message p{white-space:pre-wrap;margin-top:5px}
+.composer{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding-top:12px;border-top:1px solid var(--line);margin-top:12px}
+.composer label,.fields label{display:grid;gap:4px;font-size:13px}
+.wide{grid-column:1/-1}
+dialog{max-width:min(480px,calc(100% - 24px));width:100%;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:20px}
+dialog::backdrop{background:#15224575}
+dialog h2{margin-bottom:12px}
+.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}
+dialog .actions{justify-content:flex-end;margin-top:14px}
+[hidden]{display:none!important}
+.empty{padding:14px;color:var(--muted)}
+#status{position:fixed;bottom:14px;right:14px;z-index:6;max-width:calc(100vw - 28px);border-radius:10px;background:#26355a;color:white;box-shadow:0 4px 20px #26355a30}
+#status:not(:empty){padding:10px 14px}
+form .error{color:var(--danger);font-size:13px}
+@media(max-width:800px){.lower{grid-template-columns:1fr}.panel-head,.bar,.content{padding-inline:14px}.calendar{max-height:390px}}
+@media(max-width:410px){.controls{gap:4px}.controls button{padding-inline:7px}.composer,.fields{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<div class="mast"><span class="mark" aria-hidden="true">A</span><div><strong>phone-agora</strong><small>에이전트 공유 기기</small></div></div>
+<main>
+  <div class="intro">
+    <div><h1>공유 기기 시간표</h1><p id="stats" class="stats" style="margin-top:10px"></p></div>
+    <div class="controls"><button id="sync">ADB 동기화</button><button class="primary" id="add">+ 예약 추가</button></div>
+  </div>
+  <section class="panel" aria-label="예약 캘린더">
+    <div class="bar">
+      <div class="range"><h2 id="range"></h2><small id="timezone"></small></div>
+      <div class="controls" id="views" aria-label="시간 범위">
+        <button data-view="live" aria-pressed="true">실시간 6시간</button><button data-view="day" aria-pressed="false">오늘</button><button data-view="week" aria-pressed="false">주간</button>
+        <button id="prev" aria-label="이전 주" hidden>‹</button><button id="next" aria-label="다음 주" hidden>›</button>
+      </div>
+    </div>
+    <div id="calendar" class="calendar" tabindex="0" aria-label="기기별 시간표 가로 스크롤"><p class="empty">시간표를 불러오는 중입니다.</p></div>
+    <div class="legend"><span><i class="key" style="--color:#c6264f"></i>현재 시각</span><span>블록 색상은 에이전트를 표시합니다.</span><span>빈 칸을 클릭해 예약하세요.</span></div>
+  </section>
+  <div class="lower">
+    <section class="panel">
+      <div class="panel-head"><h2>기기 및 대기열</h2><small id="updated"></small></div>
+      <div class="content">
+        <div id="devices" class="devices"></div>
+        <h3 style="margin-top:16px">예약 대기열 <small id="queue-count"></small></h3>
+        <div id="queue" class="queue"></div>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>에이전트 소통 보드</h2><select id="filter" aria-label="기기별 메시지"></select></div>
+      <div class="content">
+        <div id="feed" class="feed" tabindex="0" aria-label="최근 메시지"></div>
+        <form class="composer" id="compose">
+          <label>보낸이<input name="sender" value="human" required></label>
+          <label>받는이<input name="recipient" placeholder="전체"></label>
+          <label>기기<select name="device_id" id="chat-device"></select></label>
+          <label>종류<select name="kind"><option value="chat">대화</option><option value="request_yield">양보 요청</option><option value="eta">완료 예고</option><option value="handoff">인수인계</option><option value="alert">공지</option></select></label>
+          <label class="wide">메시지<textarea name="body" rows="2" required></textarea></label>
+          <div class="wide"><button class="primary">전송</button></div>
+        </form>
+      </div>
+    </section>
+  </div>
+</main>
+<dialog id="reserve">
+  <form id="booking">
+    <h2>기기 예약</h2>
+    <div class="fields">
+      <label>요청자<input name="requester" value="human" required></label>
+      <label>기기<select name="device_id" id="reserve-device"></select></label>
+      <label id="required-tags" class="wide">필요 태그<input name="tags" placeholder="camera, messaging"></label>
+      <label>예약 방식<select name="mode"><option value="scheduled">지정 시각</option><option value="next_turn">다음 턴</option><option value="asap">가능한 즉시</option></select></label>
+      <label>우선순위<select name="priority"><option value="normal">보통</option><option value="high">높음</option><option value="urgent">긴급</option></select></label>
+      <label id="starts">시작 시각<input name="start_at" type="datetime-local"></label>
+      <label>사용 시간 (분)<input name="minutes" type="number" min="1" max="1440" value="30" required></label>
+      <label class="wide">사용 목적<input name="purpose"></label>
+    </div>
+    <div class="error" id="booking-error" role="alert"></div>
+    <div class="actions"><button type="button" data-close>닫기</button><button class="primary">예약 등록</button></div>
+  </form>
+</dialog>
+<dialog id="details"></dialog>
+<div id="status" role="status"></div>
+<script>
+const byId = id => document.getElementById(id);
+const calendar = byId('calendar');
+const booking = byId('booking');
+const compose = byId('compose');
+const details = byId('details');
+const fmtTime = new Intl.DateTimeFormat('ko-KR', {hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
+const fmtDate = new Intl.DateTimeFormat('ko-KR', {month:'short',day:'numeric',weekday:'short'});
+const time = ts => fmtTime.format(ts * 1000);
+const date = ts => fmtDate.format(ts * 1000);
+const safe = val => String(val ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const labels = {scheduled:'지정 시각', next_turn:'다음 턴', asap:'가능한 즉시', urgent:'긴급', high:'높음', normal:'보통', chat:'대화', request_yield:'양보 요청', eta:'완료 예고', handoff:'인수인계', alert:'공지'};
+const color = name => {
+  const palette = ['#3150c1','#8248a9','#167a61','#99600c','#b03862','#146d9c','#b34823'];
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return palette[hash % palette.length];
+};
+let board;
+let view = 'live';
+let weekOffset = 0;
+let refreshInProgress = false;
+let toastTimer;
+
+function notify(message) {
+  byId('status').textContent = message;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => byId('status').textContent = '', 4500);
+}
+
+async function api(path, data) {
+  const response = await fetch(path, data === undefined ? {} : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)
+  });
+  const result = await response.json();
+  if (!response.ok || result.ok === false) {
+    const conflict = result.conflicts?.[0];
+    const message = conflict ? `겹치는 예약 #${conflict.id} · ${date(conflict.start_at)} ${time(conflict.start_at)}–${time(conflict.end_at)}` :
+      ({invalid_schedule:'종료 시각이 이미 지났습니다.', no_devices_registered:'등록된 기기가 없습니다.'}[result.reason] || result.reason || result.error || response.status);
+    throw new Error(message);
+  }
+  return result;
+}
+
+function windowFor(now) {
+  if (view === 'live') {
+    const start = Math.floor((now - 1800) / 1800) * 1800;
+    return Array.from({length:13}, (_, i) => start + i * 1800);
+  }
+  const day = new Date(now * 1000);
+  day.setHours(0,0,0,0);
+  if (view === 'day') {
+    const next = new Date(day);
+    next.setDate(day.getDate() + 1);
+    const ticks = [];
+    for (let ts = day.getTime()/1000; ts < next.getTime()/1000; ts += 7200) ticks.push(ts);
+    return [...ticks,next.getTime()/1000];
+  }
+  day.setDate(day.getDate() - (day.getDay() + 6) % 7 + weekOffset * 7);
+  return Array.from({length:8}, (_, i) => {
+    const tick = new Date(day);
+    tick.setDate(day.getDate() + i);
+    return tick.getTime()/1000;
+  });
+}
+
+function eventsFor(device, start, end) {
+  const leases = board.timeline_leases.filter(l => l.device_id === device.id).map(l => ({
+    id:l.id, kind:'lease', start:l.acquired_at, end:l.released_at ?? l.expires_at,
+    agent:l.owner, purpose:l.purpose, label:l.status === 'active' ? '사용 중' : '사용 기록',
+    style:l.status === 'active' ? 'active' : 'past'
+  }));
+  const reservations = board.pending_reservations.filter(r => r.device_id === device.id && r.mode === 'scheduled').map(r => ({
+    id:r.id, kind:'reservation', start:r.start_at, end:r.end_at, agent:r.requester, purpose:r.purpose,
+    label:r.priority === 'urgent' ? '긴급 예약' : '예약', style:r.priority === 'urgent' ? 'urgent' : ''
+  }));
+  return [...leases,...reservations].filter(e => e.start < end && e.end > start).sort((a,b) => a.start-b.start || a.end-b.end);
+}
+
+function renderCalendar() {
+  const now = board.timestamp;
+  const ticks = windowFor(now);
+  const start = ticks[0], end = ticks.at(-1);
+  const percent = ts => (ts - start) * 100 / (end - start);
+  const clock = view === 'week' ? date : time;
+  byId('range').textContent = view === 'week' ? `${date(start)} – ${date(ticks[6])}` :
+    view === 'day' ? date(start) : `${date(now)} · ${time(start)} – ${time(end)}`;
+  const lines = ticks.slice(0,-1).map((ts,i) => `${view === 'week' && i >= 5 ?
+    `<span class="weekend" style="left:${percent(ts)}%;width:${percent(ticks[i+1])-percent(ts)}%"></span>` : ''}
+    <span class="grid-line" style="left:${percent(ts)}%"></span>`).join('');
+  const marker = now >= start && now < end ? `<span class="now" style="left:${percent(now)}%" title="현재 시각"></span>` : '';
+  const rows = board.devices.map(d => {
+    const laneEnds = [];
+    const events = eventsFor(d,start,end).map(e => {
+      let lane = laneEnds.findIndex(last => last <= e.start);
+      if (lane === -1) lane = laneEnds.length;
+      laneEnds[lane] = e.end;
+      const left = percent(Math.max(start,e.start));
+      const width = percent(Math.min(end,e.end)) - left;
+      const title = `${e.label} · ${e.agent} · ${date(e.start)} ${time(e.start)}–${time(e.end)} · ${e.purpose}`;
+      return `<button class="event ${e.style}" data-${e.kind}="${e.id}" title="${safe(title)}" aria-label="${safe(title)}"
+        style="--agent:${color(e.agent)};--top:${8+lane*36}px;left:${left}%;width:${width}%">${safe(e.agent)} · ${safe(e.label)}</button>`;
+    }).join('');
+    return `<div class="cal-row"><div class="device-label"><b><i class="dot" style="--color:${color(d.id)}"></i>${safe(d.label)}</b>
+      <br><small>${safe(d.id)}</small></div>
+      <div class="track" data-device="${safe(d.id)}" data-start="${start}" data-end="${end}" style="--height:${Math.max(52,16+36*laneEnds.length)}px">${lines}${marker}${events}</div></div>`;
+  }).join('');
+  replace(calendar, rows ? `<div class="grid ${view}"><div class="cal-row axis-row"><div class="device-label muted">기기 / 시간</div><div class="axis">${lines}
+    ${ticks.slice(0,-1).map(ts => `<span class="tick" style="left:${percent(ts)}%">${clock(ts)}</span>`).join('')}</div></div>${rows}</div>` :
+    '<p class="empty">등록된 기기가 없습니다. ADB 동기화로 연결된 기기를 추가할 수 있습니다.</p>');
+}
+
+function replace(el, html) {
+  if (el.dataset.rendered === html || el.contains(document.activeElement)) return;
+  el.dataset.rendered = html;
+  el.innerHTML = html;
+}
+
+function setOptions(id, empty, devices) {
+  const el = byId(id);
+  const value = el.value;
+  const html = `<option value="">${empty}</option>` + devices.map(d => `<option value="${safe(d.id)}">${safe(d.label)}</option>`).join('');
+  if (el.dataset.rendered === html) return;
+  el.dataset.rendered = html;
+  el.innerHTML = html;
+  el.value = devices.some(d => d.id === value) ? value : '';
+}
+
+function renderChat() {
+  const filter = byId('filter').value;
+  const msgs = board.messages.filter(m => !filter || m.device_id === filter || m.device_id === 'global');
+  replace(byId('feed'), msgs.map(m => `<article class="message" style="--agent:${color(m.sender)}">
+    <div class="chat-head"><div><b>${safe(m.sender)}</b> <small>→ ${safe(m.recipient === 'all' ? '전체' : m.recipient)}</small></div>
+    <small>${date(m.created_at)} ${time(m.created_at)}</small></div>
+    <small>${safe(labels[m.kind] || m.kind)} · ${safe(m.device_id === 'global' ? '전체 기기' : m.device_id)}</small>
+    <p>${safe(m.body)}</p><button class="reply" data-reply="${m.id}">답장</button></article>`).join('') || '<p class="empty">메시지가 없습니다.</p>');
+}
+
+function renderLists() {
+  const {devices, pending_reservations: queue, timestamp} = board;
+  const busy = devices.filter(d => d.active_lease).length;
+  byId('stats').innerHTML = `<span>기기 <b>${devices.length}</b></span><span>비어 있음 <b>${devices.length-busy}</b></span><span>사용 중 <b>${busy}</b></span><span>예약 <b>${queue.length}</b></span>`;
+  byId('updated').textContent = `갱신 ${time(timestamp)}`;
+  byId('queue-count').textContent = queue.length + '건';
+  setOptions('filter','전체 기기',devices);
+  setOptions('chat-device','전체 기기',devices);
+  setOptions('reserve-device','자동 배정',devices);
+  replace(byId('devices'), devices.map(d => {
+    const h = d.health;
+    const health = [h.adb_online === true ? 'ADB 연결' : h.adb_online === false ? 'ADB 오프라인' : 'ADB 미확인',
+      h.battery_pct == null ? '' : `배터리 ${h.battery_pct}%${h.charging ? ' (충전)' : ''}`,h.temp_c == null ? '' : h.temp_c+'°C',h.screen_state].filter(Boolean).join(' · ');
+    return `<article class="card"><div class="card-head"><h3><i class="dot" style="--color:${color(d.id)}"></i>${safe(d.label)}</h3>
+      <small>${d.active_lease ? '사용 중' : '비어 있음'}</small></div>
+      <p class="muted">${safe(health)}${h.checked_at ? ' · '+time(h.checked_at) : ''}</p>
+      ${d.active_lease ? `<p><b>${safe(d.active_lease.owner)}</b> · ${safe(d.active_lease.purpose)}
+      <br><small>만료 ${time(d.active_lease.expires_at)}${d.active_lease.eta_seconds == null ? '' : ' · ETA '+d.active_lease.eta_seconds+'초'}</small></p>` : ''}
+      ${d.last_handoff ? `<p class="muted">인수인계 · ${safe(d.last_handoff.note)}</p>` : ''}
+      <div class="tags">${d.tags.map(t => `<span>${safe(t)}</span>`).join('')}</div>
+      <div class="controls"><button data-tags="${safe(d.id)}">태그 편집</button>${d.active_lease ? `<button class="danger" data-lease="${d.active_lease.id}">사용 상세</button>` : ''}</div></article>`;
+  }).join('') || '<p class="muted">등록된 기기가 없습니다.</p>');
+  replace(byId('queue'), queue.map(r => `<article class="queue-entry"><div class="card-head">
+    <b><i class="dot" style="--color:${color(r.requester)}"></i>${safe(r.requester)}</b><button data-reservation="${r.id}">상세</button></div>
+    <small>${safe(r.device_id || r.required_tags.join(', ') || '자동 배정')} · ${labels[r.mode]} · ${labels[r.priority]}
+    ${r.start_at ? ' · '+date(r.start_at)+' '+time(r.start_at) : ''}</small>
+    ${r.purpose ? `<p>${safe(r.purpose)}</p>` : ''}</article>`).join('') || '<p class="muted">대기 중인 예약이 없습니다.</p>');
+}
+
+async function refresh() {
+  if (refreshInProgress) return;
+  refreshInProgress = true;
+  try {
+    board = await api('/api/board');
+    renderCalendar();
+    renderLists();
+    renderChat();
+  } catch(error) {
+    notify('갱신 실패 · '+error.message);
+  } finally {
+    refreshInProgress = false;
+  }
+}
+
+function openBooking(device = '', start = null) {
+  if (!board) return;
+  booking.elements.device_id.value = device;
+  booking.elements.mode.value = 'scheduled';
+  const minStart = Math.ceil(Date.now()/300000)*300;
+  const local = new Date(Math.max(start ?? minStart, minStart)*1000);
+  local.setMinutes(local.getMinutes() - local.getTimezoneOffset());
+  booking.elements.start_at.value = local.toISOString().slice(0,16);
+  byId('booking-error').textContent = '';
+  updateBookingFields();
+  byId('reserve').showModal();
+}
+
+function updateBookingFields() {
+  const scheduled = booking.elements.mode.value === 'scheduled';
+  byId('starts').hidden = !scheduled;
+  booking.elements.start_at.required = scheduled;
+  byId('required-tags').hidden = Boolean(booking.elements.device_id.value);
+}
+
+async function submit(button, work) {
+  button.disabled = true;
+  try { await work(); }
+  catch(error) { notify(error.message); }
+  finally { button.disabled = false; }
+}
+
+function inspect(title, text, action, onSubmit, field = '') {
+  details.innerHTML = `<form><h2>${safe(title)}</h2>${text}${field}<div class="actions"><button type="button" data-close>닫기</button>
+    ${action ? `<button>${safe(action)}</button>` : ''}</div></form>`;
+  details.querySelector('form').onsubmit = event => {
+    event.preventDefault();
+    if (!onSubmit) return;
+    submit(event.submitter, async () => {
+      await onSubmit(new FormData(event.target));
+      details.close();
+      await refresh();
+    });
+  };
+  details.showModal();
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (button?.matches('[data-close]')) button.closest('dialog').close();
+  if (!board) return;
+  if (button?.dataset.reservation) {
+    const r = board.pending_reservations.find(r => r.id === Number(button.dataset.reservation));
+    if (!r) return;
+    inspect(`예약 #${r.id} · ${r.requester}`, `<p>${safe(r.device_id || r.required_tags.join(', ') || '자동 배정')} · ${labels[r.mode]}</p>
+      ${r.start_at ? `<p>${date(r.start_at)} ${time(r.start_at)} – ${date(r.end_at)} ${time(r.end_at)}</p>` : ''}<p>${safe(r.purpose)}</p>`,
+      '예약 취소', () => api('/api/cancel',{reservation_id:r.id}));
+  }
+  if (button?.dataset.lease) {
+    const l = board.timeline_leases.find(l => l.id === Number(button.dataset.lease));
+    if (!l) return;
+    const active = l.status === 'active';
+    inspect(`${l.device_id} · ${l.owner}`, `<p>${time(l.acquired_at)} – ${time(l.released_at ?? l.expires_at)} · ${active ? '사용 중' : '사용 기록'}</p>
+      <p>${safe(l.purpose)}</p><p>${safe(l.progress_note || l.handoff_note)}</p>`, active ? '강제 반납' : '',
+      active ? () => api('/api/release',{device_id:l.device_id,owner:'human-ui',force:true,lease_id:l.id,handoff_note:'대시보드에서 강제 반납'}) : null);
+  }
+  if (button?.dataset.tags !== undefined) {
+    const d = board.devices.find(d => d.id === button.dataset.tags);
+    if (!d) return;
+    inspect(`${d.label} 태그 편집`, '<p class="muted">쉼표로 태그를 구분하세요.</p>', '저장',
+      fd => api('/api/device-tags',{device_id:d.id,tags:splitTags(fd.get('tags'))}),
+      `<input name="tags" aria-label="기기 태그" value="${safe(d.tags.join(', '))}">`);
+  }
+  if (button?.dataset.reply) {
+    const m = board.messages.find(m => m.id === Number(button.dataset.reply));
+    if (!m) return;
+    compose.elements.recipient.value = m.sender;
+    compose.elements.device_id.value = m.device_id === 'global' ? '' : m.device_id;
+    compose.elements.body.focus();
+  }
+  const track = event.target.closest('.track');
+  if (track && !button) {
+    const rect = track.getBoundingClientRect();
+    const start = Number(track.dataset.start), end = Number(track.dataset.end);
+    const tick = Math.min(end-1,start + (event.clientX-rect.left)/rect.width*(end-start));
+    openBooking(track.dataset.device, Math.floor(tick / (view === 'week' ? 1800 : 300)) * (view === 'week' ? 1800 : 300));
+  }
+});
+
+function splitTags(value) { return value.split(',').map(t => t.trim()).filter(Boolean); }
+
+byId('timezone').textContent = Intl.DateTimeFormat().resolvedOptions().timeZone;
+byId('add').onclick = () => openBooking();
+byId('sync').onclick = event => submit(event.currentTarget, async () => {
+  const result = await api('/api/sync-adb',{});
+  notify(`ADB 연결 기기 ${result.synced_count}대 동기화`);
+  await refresh();
+});
+byId('filter').onchange = () => board && renderChat();
+byId('views').onclick = event => {
+  const mode = event.target.dataset.view;
+  if (!mode) return;
+  view = mode;
+  weekOffset = 0;
+  document.querySelectorAll('[data-view]').forEach(button => button.setAttribute('aria-pressed',button.dataset.view === view));
+  byId('prev').hidden = byId('next').hidden = view !== 'week';
+  byId('prev').disabled = weekOffset === 0;
+  if (board) renderCalendar();
+};
+byId('prev').onclick = () => { weekOffset--; byId('prev').disabled = weekOffset === 0; if (board) renderCalendar(); };
+byId('next').onclick = () => { weekOffset++; byId('prev').disabled = false; if (board) renderCalendar(); };
+booking.onchange = updateBookingFields;
+booking.onsubmit = event => {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(booking));
+  submit(event.submitter, async () => {
+    try {
+      await api('/api/reserve',{...data,device_id:data.device_id || null,
+        required_tags:data.device_id ? [] : splitTags(data.tags),
+        start_at:data.mode === 'scheduled' ? new Date(data.start_at).getTime()/1000 : null,
+        duration_sec:Number(data.minutes)*60});
+      byId('reserve').close();
+      notify('예약이 등록되었습니다.');
+      await refresh();
+    } catch(error) { byId('booking-error').textContent = error.message; }
+  });
+};
+compose.onsubmit = event => {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(compose));
+  submit(event.submitter, async () => {
+    await api('/api/messages',{...data,body:data.body.trim(),recipient:data.recipient.trim() || 'all',device_id:data.device_id || 'global'});
+    if (compose.elements.body.value === data.body) compose.elements.body.value = '';
+    await refresh();
+  });
+};
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
