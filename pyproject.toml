@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phone-agora"
+version = "0.1.0"
+description = "Collaborative phone desk, reservation calendar, and agent message board for AI agents sharing physical Android devices"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["mcp", "adb", "android", "multi-agent", "device-pool", "reservation", "coordination"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.scripts]
+phone-agora = "phone_agora.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

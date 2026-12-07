@@ -1,0 +1,11 @@
+{
+  "scripts": {
+    "dashboard": {
+      "command": "PYTHONPATH=src python3 -m phone_agora.cli serve --host 127.0.0.1 --port 7788",
+      "port": 7788
+    },
+    "test": {
+      "command": "PYTHONPATH=src python3 -m unittest discover -s tests -v"
+    }
+  }
+}
