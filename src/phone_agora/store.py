@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 PRIORITY_RANK = {"normal": 1, "high": 2, "urgent": 3}
 VALID_PRIORITIES = set(PRIORITY_RANK)
 VALID_MODES = {"scheduled", "next_turn", "asap"}
+MAX_REPEAT_DAYS = 90
+SCHEDULE_GUARD_SECONDS = 60
 VALID_MSG_KINDS = {"chat", "request_yield", "eta", "handoff", "alert"}
 
 
@@ -149,6 +154,23 @@ class AgoraStore:
                 CREATE INDEX IF NOT EXISTS idx_res_status
                     ON reservations(status, mode, start_at);
 
+                CREATE TABLE IF NOT EXISTS reservation_series (
+                    reservation_id INTEGER PRIMARY KEY REFERENCES reservations(id) ON DELETE CASCADE,
+                    series_id INTEGER NOT NULL REFERENCES reservations(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_reservation_series ON reservation_series(series_id);
+
+                CREATE TABLE IF NOT EXISTS reservation_notifications (
+                    reservation_id INTEGER PRIMARY KEY REFERENCES reservations(id) ON DELETE CASCADE,
+                    payload_json TEXT NOT NULL,
+                    delivered_at REAL,
+                    retry_at REAL NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_leases_usage ON leases(released_at);
+
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     device_id TEXT NOT NULL DEFAULT 'global',
@@ -183,7 +205,14 @@ class AgoraStore:
             if row["expires_at"] <= ts or not _pid_alive(int(row["pid"])):
                 conn.execute(
                     "UPDATE leases SET status = 'expired', released_at = ?, handoff_note = ? WHERE id = ?",
-                    (ts, "Lease expired automatically (TTL/PID).", row["id"]),
+                    (min(ts, row["expires_at"]), "Lease expired automatically (TTL/PID).", row["id"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE reservations SET status = 'expired', updated_at = ?
+                    WHERE status = 'claimed' AND assigned_device_id = ? AND requester = ?
+                    """,
+                    (ts, row["device_id"], row["owner"]),
                 )
                 conn.execute(
                     "INSERT INTO messages(device_id, sender, recipient, kind, body, created_at) VALUES (?, ?, 'all', 'alert', ?, ?)",
@@ -195,12 +224,12 @@ class AgoraStore:
                     ),
                 )
 
-        # Expire scheduled reservations whose end window already passed without being claimed
+        # Also expire queue entries with a requested wait deadline.
         conn.execute(
             """
             UPDATE reservations
             SET status = 'expired', updated_at = ?
-            WHERE status = 'pending' AND mode = 'scheduled' AND end_at IS NOT NULL AND end_at <= ?
+            WHERE status = 'pending' AND end_at <= ?
             """,
             (ts, ts),
         )
@@ -406,9 +435,9 @@ class AgoraStore:
         reservation_id: int | None = None,
     ) -> dict[str, Any]:
         """Claim an available device immediately if no conflicting lease/reservation blocks it."""
-        now = time.time()
         tags_req = [t for t in (required_tags or []) if t.strip()]
         with self._tx(write=True) as conn:
+            now = time.time()
             self._expire_stale(conn, now)
 
             if device_ref:
@@ -428,14 +457,26 @@ class AgoraStore:
                         "required_tags": tags_req,
                     }
 
-            # Check if owner already holds an active lease on one of the candidate devices
+            pending_res = self._ordered_pending_reservations(conn)
+            if reservation_id is not None:
+                explicit = next((row for row in pending_res if row["id"] == reservation_id), None)
+                if explicit is None or explicit["requester"] != owner:
+                    return {"ok": False, "reason": "invalid_reservation"}
+                candidates = [device for device in candidates if self._reservation_matches_device(explicit, device)]
+
+            # A plain claim can renew an existing lease.
             for dev in candidates:
                 own_lease = conn.execute(
                     "SELECT * FROM leases WHERE device_id = ? AND status = 'active' AND owner = ?",
                     (dev["id"], owner),
                 ).fetchone()
-                if own_lease:
-                    new_exp = now + max(10, int(ttl_sec))
+                if own_lease and reservation_id is None:
+                    new_exp = self._lease_deadline(
+                        conn, pending_res, dev, owner, now, now + max(10, int(ttl_sec)),
+                    )
+                    if new_exp <= now:
+                        return {"ok": False, "reason": "reservation_due"}
+
                     conn.execute(
                         """
                         UPDATE leases
@@ -459,7 +500,6 @@ class AgoraStore:
                         "lease": self._row_to_lease(updated),
                     }
 
-            pending_res = self._ordered_pending_reservations(conn)
             busy_details: list[dict[str, Any]] = []
 
             for dev in candidates:
@@ -477,45 +517,27 @@ class AgoraStore:
                     )
                     continue
 
-                # Check if another requester has a blocking reservation on this device right now
-                blocking_res = None
-                matching_own_res = None
-                for res in pending_res:
-                    if not self._reservation_matches_device(res, dev):
-                        continue
-                    if reservation_id is not None and res["id"] == reservation_id:
-                        matching_own_res = res
-                        break
-                    if res["mode"] == "scheduled":
-                        start_at = res["start_at"] or now
-                        end_at = res["end_at"] or (start_at + res["duration_sec"])
-                        # Block if the scheduled slot is active or starts within 60 seconds
-                        if (start_at - 60) <= now < end_at:
-                            if res["requester"] == owner:
-                                matching_own_res = res
-                            else:
-                                blocking_res = res
-                            break
-                    else:
-                        # next_turn / asap queue: first matching pending reservation gets priority
-                        if res["requester"] == owner:
-                            matching_own_res = res
-                        else:
-                            blocking_res = res
-                        break
-
-                if blocking_res is not None:
-                    busy_details.append(
-                        {
-                            "device_id": dev["id"],
-                            "reason": "reserved",
-                            "reservation": self._row_to_reservation(blocking_res),
-                        }
-                    )
+                next_res = self._next_for_device(pending_res, dev, now)
+                if (next_res is not None and (
+                    next_res["requester"] != owner
+                    or (next_res["mode"] == "scheduled" and next_res["start_at"] > now)
+                    or (reservation_id is not None and next_res["id"] != reservation_id)
+                )) or (reservation_id is not None and next_res is None):
+                    busy_details.append({
+                        "device_id": dev["id"], "reason": "reserved",
+                        "reservation": self._row_to_reservation(next_res) if next_res is not None else None,
+                    })
                     continue
 
+                matching_own_res = next_res
                 token = secrets.token_hex(12)
-                expires_at = now + max(10, int(ttl_sec))
+                expires_at = self._lease_deadline(
+                    conn, pending_res, dev, owner, now, now + max(10, int(ttl_sec)),
+                )
+                if matching_own_res is not None and matching_own_res["mode"] == "scheduled":
+                    expires_at = min(expires_at, matching_own_res["end_at"])
+                if expires_at <= now:
+                    continue
                 cur = conn.execute(
                     """
                     INSERT INTO leases(
@@ -575,6 +597,12 @@ class AgoraStore:
                 return {"ok": False, "reason": "invalid_token"}
 
             new_exp = now + int(extend_ttl_sec) if extend_ttl_sec else lease["expires_at"]
+            if extend_ttl_sec:
+                new_exp = self._lease_deadline(
+                    conn, self._ordered_pending_reservations(conn), dev, owner, now, new_exp,
+                )
+                if new_exp <= now:
+                    return {"ok": False, "reason": "reservation_due"}
             new_eta = eta_sec if eta_sec is not None else lease["eta_seconds"]
             new_note = progress_note if progress_note is not None else lease["progress_note"]
             conn.execute(
@@ -645,7 +673,7 @@ class AgoraStore:
                     (dev["id"], owner if not force else f"{owner} (force)", handoff_note, now),
                 )
 
-            next_waiting = self._find_next_waiting_for_device(conn, dev)
+            next_waiting = self._next_for_device(self._ordered_pending_reservations(conn), dev, now)
             return {
                 "ok": True,
                 "device_id": dev["id"],
@@ -653,21 +681,44 @@ class AgoraStore:
                 "next_reservation": self._row_to_reservation(next_waiting) if next_waiting else None,
             }
 
-    def _find_next_waiting_for_device(
-        self, conn: sqlite3.Connection, dev_row: sqlite3.Row
+    def _next_for_device(
+        self, pending: list[sqlite3.Row], device: sqlite3.Row, now: float,
     ) -> sqlite3.Row | None:
-        now = time.time()
-        for res in self._ordered_pending_reservations(conn):
-            if not self._reservation_matches_device(res, dev_row):
+        upcoming = queued = None
+        for row in pending:
+            if not self._reservation_matches_device(row, device):
                 continue
-            if res["mode"] == "scheduled":
-                start_at = res["start_at"] or now
-                end_at = res["end_at"] or (start_at + res["duration_sec"])
-                if (start_at - 60) <= now < end_at:
-                    return res
-            else:
-                return res
-        return None
+            if row["mode"] == "scheduled":
+                if row["start_at"] <= now < row["end_at"]:
+                    return row
+                if upcoming is None and now < row["start_at"] <= now + SCHEDULE_GUARD_SECONDS:
+                    upcoming = row
+            elif queued is None:
+                queued = row
+        return upcoming if upcoming is not None else queued
+
+    def _lease_deadline(
+        self, conn: sqlite3.Connection, pending: list[sqlite3.Row],
+        device: sqlite3.Row, owner: str, now: float, requested: float,
+    ) -> float:
+        next_res = self._next_for_device(pending, device, now)
+        if (next_res is not None and next_res["mode"] == "scheduled"
+                and next_res["start_at"] <= now and next_res["requester"] != owner):
+            return now
+        claimed_end = conn.execute(
+            """
+            SELECT MIN(end_at) FROM reservations
+            WHERE status = 'claimed' AND mode = 'scheduled' AND assigned_device_id = ? AND requester = ?
+            """,
+            (device["id"], owner),
+        ).fetchone()[0]
+        if claimed_end is not None:
+            requested = min(requested, claimed_end)
+        for row in pending:
+            if (row["mode"] == "scheduled" and row["start_at"] > now
+                    and self._reservation_matches_device(row, device)):
+                requested = min(requested, row["start_at"])
+        return requested
 
     def reserve_device(
         self,
@@ -680,98 +731,153 @@ class AgoraStore:
         start_at: float | None = None,
         duration_sec: int = 300,
         callback_cmd: str = "",
+        repeat_days: int = 1,
+        repeat_timezone: str = "UTC",
+        wait_timeout_sec: int | None = None,
     ) -> dict[str, Any]:
-        """Book a scheduled time window, next-turn slot, or ASAP queue entry."""
+        """Book one slot, an atomic daily series, or a queue entry."""
         if mode not in VALID_MODES:
             return {"ok": False, "reason": "invalid_mode", "valid": sorted(VALID_MODES)}
         if priority not in VALID_PRIORITIES:
             return {"ok": False, "reason": "invalid_priority", "valid": sorted(VALID_PRIORITIES)}
-
-        now = time.time()
-        tags_req = [t for t in (required_tags or []) if t.strip()]
+        if not 1 <= repeat_days <= MAX_REPEAT_DAYS or (repeat_days > 1 and mode != "scheduled"):
+            return {"ok": False, "reason": "invalid_repeat_days"}
+        if wait_timeout_sec is not None and (wait_timeout_sec <= 0 or mode == "scheduled"):
+            return {"ok": False, "reason": "invalid_wait_timeout"}
+        tags = [tag.strip() for tag in (required_tags or []) if tag.strip()]
         dur = max(30, int(duration_sec))
 
         with self._tx(write=True) as conn:
+            now = time.time()
             self._expire_stale(conn, now)
-            resolved_dev_id: str | None = None
             if device_ref:
-                dev = self._resolve_device_row(conn, device_ref)
-                if not dev:
+                device = self._resolve_device_row(conn, device_ref)
+                if not device:
                     return {"ok": False, "reason": "device_not_found", "device_ref": device_ref}
-                resolved_dev_id = dev["id"]
-            elif not tags_req:
-                # Allow un-tagged ASAP/next_turn across any device; check at least one device exists
-                cnt = conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
-                if cnt == 0:
+                devices = [device]
+            else:
+                devices = conn.execute("SELECT * FROM devices ORDER BY id").fetchall()
+                if not devices and not tags:
                     return {"ok": False, "reason": "no_devices_registered"}
+            device_id = devices[0]["id"] if device_ref else None
+            intervals: list[tuple[float | None, float | None]] = [
+                (None, now + wait_timeout_sec if wait_timeout_sec else None)
+            ]
 
-            eff_start = start_at if start_at is not None else (now if mode == "scheduled" else None)
-            eff_end = (eff_start + dur) if eff_start is not None else None
+            if mode == "scheduled":
+                start = now if start_at is None else start_at
+                if not math.isfinite(start) or not math.isfinite(start + dur) or start + dur <= now:
+                    return {"ok": False, "reason": "invalid_schedule"}
+                starts = [start]
+                if repeat_days > 1:
+                    try:
+                        zone = ZoneInfo(repeat_timezone)
+                        local = datetime.fromtimestamp(start, zone)
+                        for day in range(1, repeat_days):
+                            occurrence = local + timedelta(days=day)
+                            stamp = occurrence.timestamp()
+                            if datetime.fromtimestamp(stamp, zone).replace(tzinfo=None) != occurrence.replace(tzinfo=None):
+                                return {"ok": False, "reason": "nonexistent_local_time", "date": occurrence.isoformat()}
+                            starts.append(stamp)
+                    except (ZoneInfoNotFoundError, OverflowError, ValueError, OSError):
+                        return {"ok": False, "reason": "invalid_repeat_timezone_or_date"}
+                    if any(left + dur > right for left, right in zip(starts, starts[1:])):
+                        return {"ok": False, "reason": "series_self_conflict"}
 
-            if mode == "scheduled" and resolved_dev_id is not None and eff_start is not None and eff_end is not None:
-                conflicts = conn.execute(
+                candidates = [
+                    d for d in devices if device_ref or self._device_matches_tags(_json_list(d["tags_json"]), tags)
+                ]
+                if not candidates:
+                    return {"ok": False, "reason": "no_matching_device"}
+                existing = conn.execute(
                     """
-                    SELECT * FROM reservations
-                    WHERE status IN ('pending', 'claimed')
-                      AND mode = 'scheduled'
-                      AND device_id = ?
-                      AND start_at < ?
-                      AND end_at > ?
+                    SELECT * FROM reservations WHERE mode = 'scheduled'
+                      AND status IN ('pending', 'claimed') AND start_at < ? AND end_at > ?
                     """,
-                    (resolved_dev_id, eff_end, eff_start),
+                    (starts[-1] + dur, start),
                 ).fetchall()
-                if conflicts:
+                active = {
+                    row["device_id"]: row for row in conn.execute("SELECT * FROM leases WHERE status = 'active'")
+                }
+                conflicts: dict[int, dict[str, Any]] = {}
+                busy_devices = []
+                for candidate in candidates:
+                    candidate_id = candidate["id"]
+                    overlaps = [
+                        row for row in existing
+                        if ((row["assigned_device_id"] == candidate_id or self._reservation_matches_device(row, candidate))
+                            and any(row["start_at"] < stamp + dur and row["end_at"] > stamp for stamp in starts))
+                    ]
+                    conflicts.update((row["id"], self._row_to_reservation(row)) for row in overlaps)
+                    if candidate_id in active and active[candidate_id]["expires_at"] > start:
+                        busy_devices.append(candidate_id)
+                    elif not overlaps:
+                        device_id = candidate_id
+                        break
+                else:
                     return {
-                        "ok": False,
-                        "reason": "schedule_conflict",
-                        "conflicts": [self._row_to_reservation(c) for c in conflicts],
+                        "ok": False, "reason": "schedule_conflict", "conflicts": list(conflicts.values()),
+                        "busy_devices": busy_devices,
                     }
+                intervals = [(stamp, stamp + dur) for stamp in starts]
 
-            cur = conn.execute(
-                """
-                INSERT INTO reservations(
-                    device_id, required_tags_json, requester, purpose, priority,
-                    mode, start_at, duration_sec, end_at, status, callback_cmd, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-                """,
-                (
-                    resolved_dev_id,
-                    json.dumps(tags_req, ensure_ascii=False),
-                    requester,
-                    purpose,
-                    priority,
-                    mode,
-                    eff_start,
-                    dur,
-                    eff_end,
-                    callback_cmd,
-                    now,
-                    now,
-                ),
-            )
-            res_id = cur.lastrowid
-            target_label = resolved_dev_id or (f"tags:{','.join(tags_req)}" if tags_req else "global")
+            reservation_ids = []
+            for start, end in intervals:
+                cur = conn.execute(
+                    """
+                    INSERT INTO reservations(
+                        device_id, required_tags_json, requester, purpose, priority, mode,
+                        start_at, duration_sec, end_at, status, callback_cmd, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                    """,
+                    (device_id, json.dumps(tags, ensure_ascii=False), requester, purpose, priority, mode,
+                     start, dur, end, callback_cmd, now, now),
+                )
+                reservation_ids.append(cur.lastrowid)
+            first_id = reservation_ids[0]
+            if repeat_days > 1:
+                conn.executemany(
+                    "INSERT INTO reservation_series(reservation_id, series_id) VALUES (?, ?)",
+                    [(res_id, first_id) for res_id in reservation_ids],
+                )
+            # The queue and lookahead already signal when a scheduled reservation approaches.
+            target = device_id or (f"tags:{','.join(tags)}" if tags else "global")
             conn.execute(
-                "INSERT INTO messages(device_id, sender, recipient, kind, body, created_at) VALUES (?, ?, 'all', 'request_yield', ?, ?)",
-                (
-                    resolved_dev_id or "global",
-                    requester,
-                    f"Reserved [{mode}/{priority}] on {target_label} ({dur}s): {purpose}",
-                    now,
-                ),
+                "INSERT INTO messages(device_id, sender, recipient, kind, body, created_at) VALUES (?, ?, 'all', ?, ?, ?)",
+                (device_id or "global", requester, "alert",
+                 f"Reserved [{mode}/{priority}] on {target} ({dur}s, {repeat_days} slots): {purpose}", now),
             )
-            row = conn.execute("SELECT * FROM reservations WHERE id = ?", (res_id,)).fetchone()
-            assert row is not None
-            return {"ok": True, "reservation": self._row_to_reservation(row)}
+            row = conn.execute("SELECT * FROM reservations WHERE id = ?", (first_id,)).fetchone()
+            result = {"ok": True, "reservation": self._row_to_reservation(row)}
+            if repeat_days > 1:
+                result.update(series_id=first_id, reservation_ids=reservation_ids)
+            return result
 
-    def cancel_reservation(self, reservation_id: int, requester: str | None = None) -> dict[str, Any]:
-        now = time.time()
+    def cancel_reservation(
+        self, reservation_id: int, requester: str | None = None, series: bool = False,
+    ) -> dict[str, Any]:
         with self._tx(write=True) as conn:
+            now = time.time()
+            self._expire_stale(conn, now)
             row = conn.execute("SELECT * FROM reservations WHERE id = ?", (reservation_id,)).fetchone()
             if not row:
                 return {"ok": False, "reason": "not_found"}
             if requester and row["requester"] != requester:
                 return {"ok": False, "reason": "not_owner", "owner": row["requester"]}
+            if series:
+                group = conn.execute(
+                    "SELECT series_id FROM reservation_series WHERE reservation_id = ?", (reservation_id,)
+                ).fetchone()
+                if group:
+                    cancelled = conn.execute(
+                        """
+                        UPDATE reservations SET status = 'cancelled', updated_at = ?
+                        WHERE status = 'pending' AND id IN
+                            (SELECT reservation_id FROM reservation_series WHERE series_id = ?)
+                        """,
+                        (now, group["series_id"]),
+                    ).rowcount
+                    return {"ok": True, "reservation_id": reservation_id, "cancelled": cancelled}
             if row["status"] not in ("pending", "claimed"):
                 return {"ok": False, "reason": "already_closed", "status": row["status"]}
             conn.execute(
@@ -906,7 +1012,80 @@ class AgoraStore:
             ).fetchall()
             return [self._row_to_message(r) for r in rows]
 
-    def get_board(self, message_limit: int = 25) -> dict[str, Any]:
+    def maintenance_tick(self) -> None:
+        """Expire stale state and record the first time a pending turn is claimable."""
+        with self._tx(write=True) as conn:
+            now = time.time()
+            self._expire_stale(conn, now)
+            pending = self._ordered_pending_reservations(conn)
+            idle = conn.execute(
+                """
+                SELECT d.* FROM devices d WHERE NOT EXISTS
+                    (SELECT 1 FROM leases l WHERE l.device_id = d.id AND l.status = 'active')
+                ORDER BY d.id
+                """
+            )
+            seen: set[int] = set()
+            for device in idle:
+                row = self._next_for_device(pending, device, now)
+                if row is None or (row["mode"] == "scheduled" and row["start_at"] > now):
+                    continue
+                res_id = row["id"]
+                if res_id in seen:
+                    continue
+                seen.add(res_id)
+                payload = {
+                    "event": "reservation.ready", "reservation_id": res_id,
+                    "requester": row["requester"], "device_id": device["id"],
+                    "mode": row["mode"], "start_at": row["start_at"], "end_at": row["end_at"],
+                }
+                inserted = conn.execute(
+                    "INSERT OR IGNORE INTO reservation_notifications(reservation_id, payload_json) VALUES (?, ?)",
+                    (res_id, json.dumps(payload, ensure_ascii=False)),
+                ).rowcount
+                if inserted:
+                    conn.execute(
+                        """
+                        INSERT INTO messages(device_id, sender, recipient, kind, body, created_at)
+                        VALUES (?, 'system', ?, 'alert', ?, ?)
+                        """,
+                        (device["id"], row["requester"], f"Reservation #{res_id} is ready to claim.", now),
+                    )
+
+    def take_notification(self) -> tuple[dict[str, Any], int] | None:
+        """Reserve a webhook delivery attempt across workers, with persisted backoff."""
+        with self._tx(write=True) as conn:
+            now = time.time()
+            row = conn.execute(
+                """
+                SELECT n.* FROM reservation_notifications n JOIN reservations r ON r.id = n.reservation_id
+                WHERE n.delivered_at IS NULL AND n.retry_at <= ?
+                  AND r.status = 'pending' AND (r.end_at IS NULL OR r.end_at > ?)
+                ORDER BY n.retry_at, n.reservation_id LIMIT 1
+                """,
+                (now, now),
+            ).fetchone()
+            if row is None:
+                return None
+            attempt = row["attempts"] + 1
+            delay = min(300, 15 * 2 ** min(attempt - 1, 5))
+            conn.execute(
+                "UPDATE reservation_notifications SET retry_at = ?, attempts = ? WHERE reservation_id = ?",
+                (now + delay, attempt, row["reservation_id"]),
+            )
+            return json.loads(row["payload_json"]), attempt
+
+    def mark_notification_delivered(self, reservation_id: int, attempt: int) -> None:
+        with self._tx(write=True) as conn:
+            conn.execute(
+                """
+                UPDATE reservation_notifications SET delivered_at = ?
+                WHERE reservation_id = ? AND attempts = ? AND delivered_at IS NULL
+                """,
+                (time.time(), reservation_id, attempt),
+            )
+
+    def get_board(self, message_limit: int = 25, usage_start: float | None = None) -> dict[str, Any]:
         """Return a complete snapshot of devices, active leases, reservations, and messages."""
         now = time.time()
         with self._tx(write=True) as conn:
@@ -916,14 +1095,35 @@ class AgoraStore:
             lease_by_dev = {r["device_id"]: self._row_to_lease(r) for r in active_leases}
 
             res_rows = self._ordered_pending_reservations(conn)
-            reservations = [self._row_to_reservation(r) for r in res_rows]
+            series = dict(conn.execute(
+                """
+                SELECT s.reservation_id, s.series_id FROM reservation_series s
+                JOIN reservations r ON r.id = s.reservation_id WHERE r.status = 'pending'
+                """
+            ))
+            reservations = [
+                {**self._row_to_reservation(r), "series_id": series.get(r["id"])}
+                for r in res_rows
+            ]
+
+            if usage_start is None or not now - 26 * 3600 <= usage_start <= now:
+                usage_start = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            usage = conn.execute(
+                """
+                SELECT owner, SUM(MAX(0, MIN(COALESCE(released_at, expires_at), ?) - MAX(acquired_at, ?))) AS seconds
+                FROM leases
+                WHERE released_at > ? OR status = 'active'
+                GROUP BY owner HAVING seconds > 0 ORDER BY seconds DESC, owner
+                """,
+                (now, usage_start, usage_start),
+            ).fetchall()
 
             msg_rows = conn.execute(
                 "SELECT * FROM messages ORDER BY id DESC LIMIT ?",
                 (max(1, min(200, int(message_limit))),),
             ).fetchall()
 
-            window_start = now - 7 * 86400
+            window_start = now - 8 * 86400
             timeline_rows = conn.execute(
                 """
                 SELECT * FROM leases
@@ -968,5 +1168,6 @@ class AgoraStore:
                 "devices": device_cards,
                 "pending_reservations": reservations,
                 "timeline_leases": [self._row_to_lease(r) for r in timeline_rows],
+                "usage_today": {"start_at": usage_start, "by_agent": [dict(row) for row in usage]},
                 "messages": [self._row_to_message(m) for m in msg_rows],
             }

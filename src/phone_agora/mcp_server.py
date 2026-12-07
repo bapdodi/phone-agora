@@ -102,6 +102,9 @@ def _tools_schema() -> list[dict[str, Any]]:
                     "priority": {"type": "string", "enum": ["normal", "high", "urgent"], "default": "normal"},
                     "start_at": {"type": "string", "description": "ISO timestamp or relative offset like '+10m' (for scheduled)"},
                     "duration_sec": {"type": "integer", "default": 300},
+                    "repeat_days": {"type": "integer", "minimum": 1, "maximum": 90, "default": 1},
+                    "repeat_timezone": {"type": "string", "description": "IANA timezone for daily repeats", "default": "UTC"},
+                    "wait_timeout_sec": {"type": "integer", "minimum": 1, "description": "Optional expiry for next-turn and ASAP entries"},
                 },
                 "required": ["requester", "purpose"],
             },
@@ -114,6 +117,7 @@ def _tools_schema() -> list[dict[str, Any]]:
                 "properties": {
                     "reservation_id": {"type": "integer"},
                     "requester": {"type": "string"},
+                    "series": {"type": "boolean", "default": False},
                 },
                 "required": ["reservation_id"],
             },
@@ -231,10 +235,14 @@ class McpDispatcher:
                 priority=a.get("priority", "normal"),
                 start_at=_parse_iso_or_offset(a.get("start_at")),
                 duration_sec=int(a.get("duration_sec", 300)),
+                repeat_days=int(a.get("repeat_days", 1)),
+                repeat_timezone=a.get("repeat_timezone", "UTC"),
+                wait_timeout_sec=a.get("wait_timeout_sec"),
             ),
             "agora_cancel_reservation": lambda a: self.store.cancel_reservation(
                 reservation_id=int(a["reservation_id"]),
                 requester=a.get("requester"),
+                series=bool(a.get("series", False)),
             ),
             "agora_check_yield": lambda a: self.store.check_yield(
                 device_ref=a["device_id"],

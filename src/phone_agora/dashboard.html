@@ -105,6 +105,8 @@ form .error{color:var(--danger);font-size:13px}
       <div class="panel-head"><h2>기기 및 대기열</h2><small id="updated"></small></div>
       <div class="content">
         <div id="devices" class="devices"></div>
+        <h3 style="margin-top:16px">오늘 에이전트별 점유 시간</h3>
+        <div id="usage" class="tags"></div>
         <h3 style="margin-top:16px">예약 대기열 <small id="queue-count"></small></h3>
         <div id="queue" class="queue"></div>
       </div>
@@ -136,6 +138,8 @@ form .error{color:var(--danger);font-size:13px}
       <label>우선순위<select name="priority"><option value="normal">보통</option><option value="high">높음</option><option value="urgent">긴급</option></select></label>
       <label id="starts">시작 시각<input name="start_at" type="datetime-local"></label>
       <label>사용 시간 (분)<input name="minutes" type="number" min="1" max="1440" value="30" required></label>
+      <label id="repeats">매일 반복 (총 횟수)<input name="repeat_days" type="number" min="1" max="90" value="1"></label>
+      <label id="wait" hidden>최대 대기 (분)<input name="wait_minutes" type="number" min="1" max="10080" placeholder="미지정"></label>
       <label class="wide">사용 목적<input name="purpose"></label>
     </div>
     <div class="error" id="booking-error" role="alert"></div>
@@ -304,10 +308,17 @@ function renderLists() {
       <div class="tags">${d.tags.map(t => `<span>${safe(t)}</span>`).join('')}</div>
       <div class="controls"><button data-tags="${safe(d.id)}">태그 편집</button>${d.active_lease ? `<button class="danger" data-lease="${d.active_lease.id}">사용 상세</button>` : ''}</div></article>`;
   }).join('') || '<p class="muted">등록된 기기가 없습니다.</p>');
+  const usage = board.usage_today?.by_agent || [];
+  replace(byId('usage'), usage.map(row => {
+    const minutes = Math.floor(row.seconds/60);
+    const duration = minutes >= 60 ? `${Math.floor(minutes/60)}시간 ${minutes%60}분` : minutes ? `${minutes}분` : '1분 미만';
+    return `<span><i class="dot" style="--color:${color(row.owner)}"></i>${safe(row.owner)} · ${duration}</span>`;
+  }).join('') || '<small>오늘 사용 기록이 없습니다.</small>');
   replace(byId('queue'), queue.map(r => `<article class="queue-entry"><div class="card-head">
     <b><i class="dot" style="--color:${color(r.requester)}"></i>${safe(r.requester)}</b><button data-reservation="${r.id}">상세</button></div>
     <small>${safe(r.device_id || r.required_tags.join(', ') || '자동 배정')} · ${labels[r.mode]} · ${labels[r.priority]}
-    ${r.start_at ? ' · '+date(r.start_at)+' '+time(r.start_at) : ''}</small>
+    ${r.start_at ? ' · '+date(r.start_at)+' '+time(r.start_at) : r.end_at ? ' · 대기 만료 '+date(r.end_at)+' '+time(r.end_at) : ''}
+    ${r.series_id ? ' · 매일 반복' : ''}</small>
     ${r.purpose ? `<p>${safe(r.purpose)}</p>` : ''}</article>`).join('') || '<p class="muted">대기 중인 예약이 없습니다.</p>');
 }
 
@@ -315,7 +326,9 @@ async function refresh() {
   if (refreshInProgress) return;
   refreshInProgress = true;
   try {
-    board = await api('/api/board');
+    const today = new Date();
+    today.setHours(0,0,0,0);
+    board = await api('/api/board?usage_start='+today.getTime()/1000);
     renderCalendar();
     renderLists();
     renderChat();
@@ -341,7 +354,10 @@ function openBooking(device = '', start = null) {
 
 function updateBookingFields() {
   const scheduled = booking.elements.mode.value === 'scheduled';
-  byId('starts').hidden = !scheduled;
+  byId('starts').hidden = byId('repeats').hidden = !scheduled;
+  byId('wait').hidden = scheduled;
+  booking.elements.repeat_days.disabled = !scheduled;
+  booking.elements.wait_minutes.disabled = scheduled;
   booking.elements.start_at.required = scheduled;
   byId('required-tags').hidden = Boolean(booking.elements.device_id.value);
 }
@@ -377,7 +393,8 @@ document.addEventListener('click', event => {
     if (!r) return;
     inspect(`예약 #${r.id} · ${r.requester}`, `<p>${safe(r.device_id || r.required_tags.join(', ') || '자동 배정')} · ${labels[r.mode]}</p>
       ${r.start_at ? `<p>${date(r.start_at)} ${time(r.start_at)} – ${date(r.end_at)} ${time(r.end_at)}</p>` : ''}<p>${safe(r.purpose)}</p>`,
-      '예약 취소', () => api('/api/cancel',{reservation_id:r.id}));
+      '예약 취소', fd => api('/api/cancel',{reservation_id:r.id,series:fd.get('series') === 'on'}),
+      r.series_id ? '<label><input type="checkbox" name="series"> 이 반복 예약의 모든 대기 일정 취소</label>' : '');
   }
   if (button?.dataset.lease) {
     const l = board.timeline_leases.find(l => l.id === Number(button.dataset.lease));
@@ -441,7 +458,10 @@ booking.onsubmit = event => {
       await api('/api/reserve',{...data,device_id:data.device_id || null,
         required_tags:data.device_id ? [] : splitTags(data.tags),
         start_at:data.mode === 'scheduled' ? new Date(data.start_at).getTime()/1000 : null,
-        duration_sec:Number(data.minutes)*60});
+        duration_sec:Number(data.minutes)*60,
+        repeat_days:Number(data.repeat_days || 1),
+        repeat_timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+        wait_timeout_sec:data.wait_minutes ? Number(data.wait_minutes)*60 : null});
       byId('reserve').close();
       notify('예약이 등록되었습니다.');
       await refresh();

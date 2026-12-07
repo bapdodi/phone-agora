@@ -8,10 +8,12 @@ import os
 import sys
 import time
 from datetime import datetime
+from threading import Event
 from typing import Any
 
 from .adb import list_adb_devices, probe_device_health
 from .mcp_server import run_mcp_stdio
+from .notifications import ReservationWorker
 from .store import AgoraStore
 from .web import serve_http
 
@@ -174,10 +176,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_res.add_argument("--in", dest="in_offset", help="Relative start offset (e.g. 10m, 1h)")
     sp_res.add_argument("--dur", default="5m", help="Reservation duration (e.g. 3m, 300s, 1h)")
     sp_res.add_argument("--callback-cmd", default="", help="Optional metadata command/target")
+    sp_res.add_argument("--repeat-days", type=int, default=1, help="Daily occurrences, including the first (1–90)")
+    sp_res.add_argument("--repeat-timezone", default="UTC", help="IANA timezone for daily repeats")
+    sp_res.add_argument("--wait-timeout", type=_parse_duration, help="Queue expiry, e.g. 30m")
 
     sp_cancel = sub.add_parser("cancel", help="Cancel a pending reservation")
     sp_cancel.add_argument("reservation_id", type=int)
     sp_cancel.add_argument("--who")
+    sp_cancel.add_argument("--series", action="store_true", help="Cancel all pending occurrences in the series")
 
     sp_yield = sub.add_parser("yield-check", help="Check if another agent is waiting/reserved for this device")
     sp_yield.add_argument("device")
@@ -218,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_serve = sub.add_parser("serve", help="Run Web Dashboard & REST API server")
     sp_serve.add_argument("--host", default="127.0.0.1")
     sp_serve.add_argument("--port", type=int, default=7788)
+    sub.add_parser("worker", help="Run reservation expiry and ready notifications without the dashboard")
 
     sub.add_parser("mcp", help="Run MCP (Model Context Protocol) stdio server")
     return p
@@ -301,12 +308,15 @@ def main(argv: list[str] | None = None) -> int:
             start_at=start_ts,
             duration_sec=dur_sec,
             callback_cmd=args.callback_cmd,
+            repeat_days=args.repeat_days,
+            repeat_timezone=args.repeat_timezone,
+            wait_timeout_sec=args.wait_timeout,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else res)
         return 0 if res["ok"] else 1
 
     if args.cmd == "cancel":
-        res = store.cancel_reservation(args.reservation_id, requester=args.who)
+        res = store.cancel_reservation(args.reservation_id, requester=args.who, series=args.series)
         print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else res)
         return 0 if res["ok"] else 1
 
@@ -364,8 +374,17 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(store.list_devices(), ensure_ascii=False, indent=2))
             return 0
 
-    if args.cmd == "serve":
-        serve_http(store, host=args.host, port=args.port)
+    if args.cmd in ("serve", "worker"):
+        worker = ReservationWorker(
+            store, os.environ.get("PHONE_AGORA_READY_WEBHOOK"), os.environ.get("PHONE_AGORA_WEBHOOK_TOKEN"),
+        )
+        if args.cmd == "serve":
+            serve_http(store, host=args.host, port=args.port, worker=worker)
+        else:
+            try:
+                worker.run(Event())
+            except KeyboardInterrupt:
+                pass
         return 0
 
     if args.cmd == "mcp":

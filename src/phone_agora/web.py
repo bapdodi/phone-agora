@@ -11,9 +11,10 @@ from http import HTTPStatus
 from importlib.resources import files
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .adb import list_adb_devices, probe_device_health
+from .notifications import ReservationWorker
 from .store import AgoraStore
 
 
@@ -83,7 +84,8 @@ def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[Bas
             return value
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urlparse(self.path).path
+            url = urlparse(self.path)
+            path = url.path
             if path in ("/", "/index.html"):
                 body = dashboard.read_bytes()
                 self.send_response(HTTPStatus.OK)
@@ -93,7 +95,13 @@ def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[Bas
                 self.wfile.write(body)
                 return
             if path == "/api/board":
-                self._send_json(store.get_board())
+                usage_start = parse_qs(url.query).get("usage_start", [None])[0]
+                try:
+                    usage_start = float(usage_start) if usage_start is not None else None
+                except ValueError:
+                    self._send_json({"ok": False, "reason": "invalid_usage_start"}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(store.get_board(usage_start=usage_start))
                 return
             if path == "/api/devices":
                 self._send_json({"devices": store.list_devices()})
@@ -168,6 +176,9 @@ def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[Bas
                     priority=data.get("priority", "normal"),
                     start_at=start_ts,
                     duration_sec=int(data.get("duration_sec", 300)),
+                    repeat_days=int(data.get("repeat_days", 1)),
+                    repeat_timezone=data.get("repeat_timezone", "UTC"),
+                    wait_timeout_sec=int(data["wait_timeout_sec"]) if data.get("wait_timeout_sec") is not None else None,
                 )
                 self._send_json(res, HTTPStatus.OK if res["ok"] else HTTPStatus.CONFLICT)
                 return
@@ -176,6 +187,7 @@ def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[Bas
                 res = store.cancel_reservation(
                     reservation_id=int(data["reservation_id"]),
                     requester=data.get("requester"),
+                    series=bool(data.get("series", False)),
                 )
                 self._send_json(res)
                 return
@@ -233,11 +245,15 @@ def make_handler(store: AgoraStore, adb: DashboardAdb | None = None) -> type[Bas
     return AgoraHandler
 
 
-def serve_http(store: AgoraStore, host: str = "127.0.0.1", port: int = 7788) -> None:
+def serve_http(
+    store: AgoraStore, host: str = "127.0.0.1", port: int = 7788, worker: ReservationWorker | None = None,
+) -> None:
     adb = DashboardAdb(store)
     server = ThreadingHTTPServer((host, port), make_handler(store, adb))
     stop = threading.Event()
     threading.Thread(target=adb.run, args=(stop,), daemon=True, name="adb-health").start()
+    threading.Thread(target=(worker or ReservationWorker(store)).run, args=(stop,),
+                     daemon=True, name="reservations").start()
     print(f"phone-agora dashboard listening on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
