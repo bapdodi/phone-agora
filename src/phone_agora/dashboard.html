@@ -60,6 +60,10 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .card p{margin-top:5px}
 .card button,.queue-entry button,.reply{font-size:12px;padding:4px 8px}
 .tags{margin:7px 0}.tags span{font-size:11px;color:#354789;background:var(--soft);padding:1px 6px;border-radius:4px}
+.settings{display:flex;flex-wrap:wrap;gap:5px;margin:7px 0}
+.settings span{font-size:11px;padding:2px 6px;border-radius:4px;background:#f0f3f8;color:var(--muted);border:1px solid var(--line)}
+.settings span.ok{background:#eaf7f1;color:var(--success);border-color:#c6e8d9}
+.settings span.warn{background:#fff4e5;color:#8a5300;border-color:#f3d6a7}
 .queue,.feed{display:grid;gap:8px}
 .queue{margin-top:8px;max-height:408px;overflow:auto}
 .feed{align-content:start;max-height:360px;min-height:110px;overflow:auto}
@@ -73,6 +77,9 @@ dialog::backdrop{background:#15224575}
 dialog h2{margin-bottom:12px}
 .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}
 dialog .actions{justify-content:flex-end;margin-top:14px}
+#screen img{display:block;max-width:100%;max-height:70vh;margin:auto;object-fit:contain;background:var(--paper)}
+#screen img[hidden]{display:none}
+#auth input{width:100%}
 [hidden]{display:none!important}
 .empty{padding:14px;color:var(--muted)}
 #status{position:fixed;bottom:14px;right:14px;z-index:6;max-width:calc(100vw - 28px);border-radius:10px;background:#26355a;color:white;box-shadow:0 4px 20px #26355a30}
@@ -147,6 +154,20 @@ form .error{color:var(--danger);font-size:13px}
   </form>
 </dialog>
 <dialog id="details" aria-labelledby="details-title"></dialog>
+<dialog id="screen" aria-labelledby="screen-title">
+  <h2 id="screen-title"></h2>
+  <p id="screen-status" role="status"></p>
+  <img id="screen-image" alt="기기 화면 캡처" hidden>
+  <div class="actions"><button type="button" data-close>닫기</button></div>
+</dialog>
+<dialog id="auth" aria-labelledby="auth-title">
+  <form>
+    <h2 id="auth-title">API 토큰</h2>
+    <input name="token" type="password" aria-label="API 토큰" autocomplete="off" required>
+    <p id="auth-error" role="status"></p>
+    <div class="actions"><button class="primary">연결</button></div>
+  </form>
+</dialog>
 <div id="status" role="status"></div>
 <script>
 const byId = id => document.getElementById(id);
@@ -154,6 +175,8 @@ const calendar = byId('calendar');
 const booking = byId('booking');
 const compose = byId('compose');
 const details = byId('details');
+const auth = byId('auth');
+const screenDialog = byId('screen');
 const fmtTime = new Intl.DateTimeFormat('ko-KR', {hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
 const fmtDate = new Intl.DateTimeFormat('ko-KR', {month:'short',day:'numeric',weekday:'short'});
 const time = ts => fmtTime.format(ts * 1000);
@@ -171,6 +194,10 @@ let view = 'live';
 let weekOffset = 0;
 let refreshInProgress = false;
 let toastTimer;
+const tokenKey = 'phone-agora.api-token';
+let apiToken = sessionStorage.getItem(tokenKey) || '';
+let screenCapture;
+let screenUrl;
 
 function notify(message) {
   byId('status').textContent = message;
@@ -178,8 +205,21 @@ function notify(message) {
   toastTimer = setTimeout(() => byId('status').textContent = '', 4500);
 }
 
+async function apiFetch(path, options = {}) {
+  const headers = new Headers(options.headers);
+  if (apiToken) headers.set('Authorization', 'Bearer '+apiToken);
+  const response = await fetch(path, {...options, headers});
+  if (response.status === 401 && !auth.open) {
+    sessionStorage.removeItem(tokenKey);
+    apiToken = '';
+    if (screenDialog.open) screenDialog.close();
+    auth.showModal();
+  }
+  return response;
+}
+
 async function api(path, data) {
-  const response = await fetch(path, data === undefined ? {} : {
+  const response = await apiFetch(path, data === undefined ? {} : {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)
   });
   const result = await response.json();
@@ -286,6 +326,53 @@ function renderChat() {
     <p>${safe(m.body)}</p><button class="reply" data-reply="${m.id}">답장</button></article>`).join('') || '<p class="empty">메시지가 없습니다.</p>');
 }
 
+function renderSettings(s) {
+  if (!s || !Object.keys(s).length) return '';
+  const items = [];
+  const pill = (text, cls = '') => `<span${cls ? ` class="${cls}"` : ''}>${safe(text)}</span>`;
+  if (s.android_version) items.push(pill(`Android ${s.android_version}`));
+  if (s.screen_off_timeout_ms != null) {
+    const ms = s.screen_off_timeout_ms;
+    const dur = ms >= 60000 && ms % 60000 === 0 ? `${ms / 60000}분` : `${Math.round(ms / 1000)}초`;
+    items.push(pill(`화면꺼짐 ${dur}`, ms >= 600000 ? 'ok' : 'warn'));
+  }
+  if (s.stay_on_while_plugged_in != null) {
+    items.push(pill(`충전유지 ${s.stay_on_while_plugged_in > 0 ? 'ON' : 'OFF'}`, s.stay_on_while_plugged_in > 0 ? 'ok' : 'warn'));
+  }
+  if (s.brightness_mode != null || s.brightness != null) {
+    const mode = s.brightness_mode === 1 ? '자동' : '수동';
+    const val = s.brightness == null ? '' : ` ${s.brightness}`;
+    items.push(pill(`밝기 ${mode}${val}`, s.brightness_mode === 1 ? 'warn' : 'ok'));
+  }
+  if (s.protect_battery != null) {
+    items.push(pill(`배터리보호 ${s.protect_battery ? 'ON' : 'OFF'}`, s.protect_battery ? 'ok' : 'warn'));
+  } else {
+    items.push(pill('배터리보호 미지원'));
+  }
+  if (s.adaptive_fast_charging != null) {
+    items.push(pill(`고속충전 ${s.adaptive_fast_charging ? 'ON' : 'OFF'}`, s.adaptive_fast_charging ? 'warn' : 'ok'));
+  }
+  if (s.aod_mode != null) {
+    items.push(pill(`AOD ${s.aod_mode ? 'ON' : 'OFF'}`, s.aod_mode ? 'warn' : 'ok'));
+  }
+  if (s.doze_deep) {
+    items.push(pill(`Doze ${s.doze_deep === 'ACTIVE' ? '해제' : s.doze_deep}`, s.doze_deep === 'ACTIVE' ? 'ok' : 'warn'));
+  }
+  if (s.tailscale_whitelisted != null) {
+    items.push(pill(s.tailscale_whitelisted ? 'Tailscale 예외' : 'Tailscale 미등록', s.tailscale_whitelisted ? 'ok' : 'warn'));
+  }
+  if (s.always_on_vpn) {
+    items.push(pill('상시VPN', 'ok'));
+  }
+  if (s.lockscreen_disabled != null) {
+    items.push(pill(`잠금 ${s.lockscreen_disabled ? '없음' : '있음'}`, s.lockscreen_disabled ? 'ok' : 'warn'));
+  }
+  if (s.adb_wifi_enabled != null) {
+    items.push(pill(`무선디버깅 ${s.adb_wifi_enabled ? 'ON' : 'OFF'}`, s.adb_wifi_enabled ? 'ok' : 'warn'));
+  }
+  return items.length ? `<div class="settings" aria-label="기기 설정">${items.join('')}</div>` : '';
+}
+
 function renderLists() {
   const {devices, pending_reservations: queue, timestamp} = board;
   const busy = devices.filter(d => d.active_lease).length;
@@ -302,11 +389,15 @@ function renderLists() {
     return `<article class="card"><div class="card-head"><h3><i class="dot" style="--color:${color(d.id)}"></i>${safe(d.label)}</h3>
       <small>${d.active_lease ? '사용 중' : '비어 있음'}</small></div>
       <p class="muted">${safe(health)}${h.checked_at ? ' · '+time(h.checked_at) : ''}</p>
+      ${renderSettings(h.settings)}
       ${d.active_lease ? `<p><b>${safe(d.active_lease.owner)}</b> · ${safe(d.active_lease.purpose)}
       <br><small>만료 ${time(d.active_lease.expires_at)}${d.active_lease.eta_seconds == null ? '' : ' · ETA '+d.active_lease.eta_seconds+'초'}</small></p>` : ''}
       ${d.last_handoff ? `<p class="muted">인수인계 · ${safe(d.last_handoff.note)}</p>` : ''}
       <div class="tags">${d.tags.map(t => `<span>${safe(t)}</span>`).join('')}</div>
-      <div class="controls"><button data-tags="${safe(d.id)}">태그 편집</button>${d.active_lease ? `<button class="danger" data-lease="${d.active_lease.id}">사용 상세</button>` : ''}</div></article>`;
+      <div class="controls"><button data-tags="${safe(d.id)}">태그 편집</button>
+      ${board.adb_enabled === false ? '' : `<button data-screen="${safe(d.id)}">Screen</button>
+        <button data-reset="${safe(d.id)}"${d.active_lease ? ' disabled' : ''}>Reset</button>`}
+      ${d.active_lease ? `<button class="danger" data-lease="${d.active_lease.id}">사용 상세</button>` : ''}</div></article>`;
   }).join('') || '<p class="muted">등록된 기기가 없습니다.</p>');
   const usage = board.usage_today?.by_agent || [];
   replace(byId('usage'), usage.map(row => {
@@ -327,7 +418,7 @@ function renderLists() {
 }
 
 async function refresh() {
-  if (refreshInProgress) return;
+  if (refreshInProgress || auth.open) return;
   refreshInProgress = true;
   try {
     const today = new Date();
@@ -389,10 +480,81 @@ function inspect(title, text, action, onSubmit, field = '') {
   details.showModal();
 }
 
+async function showScreen(device) {
+  const capture = new AbortController();
+  screenCapture = capture;
+  const status = byId('screen-status');
+  const image = byId('screen-image');
+  byId('screen-title').textContent = device.label;
+  status.textContent = '화면 캡처 중…';
+  screenDialog.showModal();
+  try {
+    const response = await apiFetch('/api/screenshot?device_id='+encodeURIComponent(device.id), {signal:capture.signal});
+    if (!response.ok) throw new Error('화면 캡처 실패 · '+response.status);
+    const blob = await response.blob();
+    if (!screenDialog.open || capture.signal.aborted) return;
+    screenUrl = URL.createObjectURL(blob);
+    image.src = screenUrl;
+    image.hidden = false;
+    status.textContent = '';
+  } catch(error) {
+    if (!capture.signal.aborted) status.textContent = error.message;
+  }
+}
+
+screenDialog.addEventListener('close', () => {
+  screenCapture?.abort();
+  if (screenUrl) URL.revokeObjectURL(screenUrl);
+  screenUrl = undefined;
+  const image = byId('screen-image');
+  image.removeAttribute('src');
+  image.hidden = true;
+});
+
+auth.querySelector('form').onsubmit = event => {
+  event.preventDefault();
+  submit(event.submitter, async () => {
+    const field = event.target.elements.token;
+    const token = field.value.trim();
+    try {
+      const response = await fetch('/api/auth-check', {headers:{Authorization:'Bearer '+token}});
+      if (!response.ok) throw new Error('API 토큰을 확인하세요.');
+      sessionStorage.setItem(tokenKey, token);
+      apiToken = token;
+      field.value = '';
+      byId('auth-error').textContent = '';
+      auth.close();
+      await refresh();
+    } catch(error) {
+      byId('auth-error').textContent = error.message;
+    }
+  });
+};
+
 document.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (button?.matches('[data-close]')) button.closest('dialog').close();
   if (!board) return;
+  if (button?.dataset.screen !== undefined) {
+    const d = board.devices.find(d => d.id === button.dataset.screen);
+    if (d) showScreen(d);
+  }
+  if (button?.dataset.reset !== undefined) {
+    const d = board.devices.find(d => d.id === button.dataset.reset);
+    if (!d || d.active_lease) return;
+    const packages = d.hygiene?.clear_data || [];
+    const actions = [
+      d.hygiene?.wake && '화면 깨우기',
+      d.hygiene?.home && '홈 화면으로 이동',
+      d.hygiene?.force_stop?.length && '앱 강제 종료 · '+d.hygiene.force_stop.join(', '),
+      packages.length && '앱 데이터 삭제 · '+packages.join(', '),
+    ].filter(Boolean);
+    inspect(`${d.label} Reset`, actions.length ? `<ul>${actions.map(action => `<li>${safe(action)}</li>`).join('')}</ul>` :
+      '<p>설정된 초기화 작업이 없습니다.</p>', actions.length ? 'Reset' : '', async () => {
+      await api('/api/reset',{device_id:d.id});
+      notify('기기 초기화가 완료되었습니다.');
+    });
+  }
   if (button?.dataset.reservation) {
     const r = board.pending_reservations.find(r => r.id === Number(button.dataset.reservation));
     if (!r) return;

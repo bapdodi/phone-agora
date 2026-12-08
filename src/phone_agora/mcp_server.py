@@ -1,4 +1,4 @@
-"""Zero-dependency Model Context Protocol (MCP) stdio server for phone-agora."""
+"""Zero-dependency MCP dispatcher and stdio server for phone-agora."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from . import __version__
-from .adb import list_adb_devices, probe_device_health
+from .adb import DEFAULT_COMMAND_TIMEOUT, execute_adb, list_adb_devices, probe_device_health
 from .store import AgoraStore
 
 
@@ -183,6 +183,65 @@ def _tools_schema() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "agora_adb",
+            "description": "Run an ADB command on a device leased by the caller.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "token": {"type": "string"},
+                    "timeout_sec": {"type": "number", "exclusiveMinimum": 0, "default": DEFAULT_COMMAND_TIMEOUT},
+                },
+                "required": ["device_id", "owner", "args"],
+            },
+        },
+        {
+            "name": "agora_inbox",
+            "description": "Get an agent's leases and yield flags, claimable and waiting reservations, and unread messages.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string"},
+                    "message_limit": {"type": "integer", "default": 25},
+                },
+                "required": ["agent"],
+            },
+        },
+        {
+            "name": "agora_configure_hygiene",
+            "description": "Replace a device's hygiene configuration. clear_data erases the named apps' data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string"},
+                    "hygiene": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "wake": {"type": "boolean"},
+                            "home": {"type": "boolean"},
+                            "force_stop": {"type": "array", "items": {"type": "string"}},
+                            "clear_data": {"type": "array", "items": {"type": "string"}},
+                            "on_claim": {"type": "boolean"},
+                            "on_release": {"type": "boolean"},
+                        },
+                    },
+                },
+                "required": ["device_id", "hygiene"],
+            },
+        },
+        {
+            "name": "agora_reset_device",
+            "description": "Apply configured hygiene actions to an idle device.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"device_id": {"type": "string"}},
+                "required": ["device_id"],
+            },
+        },
+        {
             "name": "agora_sync_adb",
             "description": "Discover connected ADB devices and update their battery, temperature, and screen wake status.",
             "inputSchema": {
@@ -198,8 +257,9 @@ def _tools_schema() -> list[dict[str, Any]]:
 class McpDispatcher:
     """Handles MCP JSON-RPC requests against an AgoraStore."""
 
-    def __init__(self, store: AgoraStore) -> None:
+    def __init__(self, store: AgoraStore, enable_adb: bool = True) -> None:
         self.store = store
+        self.enable_adb = enable_adb
         self.handlers: dict[str, Callable[[dict[str, Any]], Any]] = {
             "agora_board": lambda a: self.store.get_board(message_limit=int(a.get("message_limit", 25))),
             "agora_claim": lambda a: self.store.claim_device(
@@ -210,6 +270,7 @@ class McpDispatcher:
                 ttl_sec=int(a.get("ttl_sec", 1500)),
                 eta_sec=a.get("eta_sec"),
                 reservation_id=a.get("reservation_id"),
+                enable_adb=self.enable_adb,
             ),
             "agora_heartbeat": lambda a: self.store.heartbeat(
                 device_ref=a["device_id"],
@@ -225,6 +286,7 @@ class McpDispatcher:
                 handoff_note=a.get("handoff_note", ""),
                 token=a.get("token"),
                 force=bool(a.get("force", False)),
+                enable_adb=self.enable_adb,
             ),
             "agora_reserve": lambda a: self.store.reserve_device(
                 requester=a["requester"],
@@ -269,9 +331,31 @@ class McpDispatcher:
                 notes=a.get("notes"),
             ),
             "agora_sync_adb": self._handle_sync_adb,
+            "agora_adb": self._handle_adb,
+            "agora_inbox": lambda a: self.store.get_inbox(a["agent"], message_limit=int(a.get("message_limit", 25))),
+            "agora_configure_hygiene": lambda a: self.store.configure_hygiene(a["device_id"], a["hygiene"]),
+            "agora_reset_device": lambda a: self.store.reset_device(a["device_id"], enable_adb=self.enable_adb),
+        }
+
+    def _handle_adb(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self.enable_adb:
+            return {"ok": False, "reason": "adb_disabled"}
+        verified = self.store.verify_lease(args["device_id"], args["owner"], args.get("token"))
+        if not verified["ok"]:
+            return verified
+        proc = execute_adb(
+            verified["device"]["serial"], args["args"], timeout=args.get("timeout_sec", DEFAULT_COMMAND_TIMEOUT),
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout.decode("utf-8", errors="replace"),
+            "stderr": proc.stderr.decode("utf-8", errors="replace"),
         }
 
     def _handle_sync_adb(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self.enable_adb:
+            return {"ok": False, "reason": "adb_disabled"}
         probe = bool(args.get("probe_health", True))
         existing = {d["serial"]: d for d in self.store.list_devices()}
         synced = []
@@ -291,13 +375,31 @@ class McpDispatcher:
             synced.append(dev)
         return {"ok": True, "synced_count": len(synced), "devices": synced}
 
-    def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
+    @staticmethod
+    def rpc_error(code: int, message: str, req_id: Any = None) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+    def handle_payload(self, payload: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
+        if isinstance(payload, list):
+            if not payload:
+                return self.rpc_error(-32600, "Invalid Request")
+            replies = [reply for req in payload if (reply := self.handle_request(req)) is not None]
+            return replies or None
+        return self.handle_request(payload)
+
+    def handle_request(self, req: Any) -> dict[str, Any] | None:
+        if not isinstance(req, dict) or req.get("jsonrpc", "2.0") != "2.0" or not isinstance(req.get("method"), str):
+            return self.rpc_error(-32600, "Invalid Request")
         method = req.get("method")
         req_id = req.get("id")
-        params = req.get("params") or {}
 
         if method == "notifications/initialized" or req_id is None:
             return None
+        params = req.get("params", {})
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return self.rpc_error(-32602, "Invalid params", req_id)
 
         if method == "initialize":
             return {
@@ -318,8 +420,12 @@ class McpDispatcher:
 
         if method == "tools/call":
             name = params.get("name")
-            arguments = params.get("arguments") or {}
-            handler = self.handlers.get(name)
+            arguments = params.get("arguments", {})
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                return self.rpc_error(-32602, "Invalid tool arguments", req_id)
+            handler = self.handlers.get(name) if isinstance(name, str) else None
             if not handler:
                 return {
                     "jsonrpc": "2.0",
@@ -390,9 +496,9 @@ class McpDispatcher:
         }
 
 
-def run_mcp_stdio(store: AgoraStore) -> None:
+def run_mcp_stdio(store: AgoraStore, *, enable_adb: bool = True) -> None:
     """Run newline-delimited JSON-RPC MCP server over stdin/stdout."""
-    dispatcher = McpDispatcher(store)
+    dispatcher = McpDispatcher(store, enable_adb=enable_adb)
     for line in sys.stdin:
         raw = line.strip()
         if not raw:
@@ -408,7 +514,7 @@ def run_mcp_stdio(store: AgoraStore) -> None:
             sys.stdout.write(json.dumps(err) + "\n")
             sys.stdout.flush()
             continue
-        resp = dispatcher.handle_request(req)
+        resp = dispatcher.handle_payload(req)
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()

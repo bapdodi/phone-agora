@@ -12,10 +12,11 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from phone_agora.adb import parse_device_settings_output
 from phone_agora.cli import main as cli_main
 from phone_agora.mcp_server import McpDispatcher
 from phone_agora.store import AgoraStore
-from phone_agora.web import make_handler
+from phone_agora.web import DashboardAdb, make_handler
 
 
 class PhoneAgoraTests(unittest.TestCase):
@@ -223,6 +224,7 @@ class PhoneAgoraTests(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
                 html = resp.read().decode("utf-8")
                 self.assertIn("phone-agora", html)
+                self.assertIn("renderSettings", html)
 
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/reserve",
@@ -250,6 +252,47 @@ class PhoneAgoraTests(unittest.TestCase):
         # yield-check returns exit code 2 when should_yield is True
         self.assertEqual(cli_main(["--db", db, "yield-check", "phone-main", "--owner", "cli-a"]), 2)
         self.assertEqual(cli_main(["--db", db, "release", "phone-main", "--owner", "cli-a", "--handoff", "done"]), 0)
+
+    def test_parse_device_settings_and_preserve_on_offline(self) -> None:
+        raw = "\n".join([
+            "timeout=600000",
+            "stay_on=7",
+            "bright_mode=0",
+            "bright=40",
+            "aod=0",
+            "protect_batt=1",
+            "fast_chg=0",
+            "super_fast=0",
+            "adap_batt=0",
+            "wifi_sleep=2",
+            "adb_wifi=1",
+            "always_vpn=com.tailscale.ipn",
+            "deep=ACTIVE",
+            "ts_wl=1",
+            "lock_off=true",
+            "android=14",
+        ])
+        parsed = parse_device_settings_output(raw)
+        self.assertEqual(parsed["screen_off_timeout_ms"], 600000)
+        self.assertEqual(parsed["protect_battery"], 1)
+        self.assertTrue(parsed["tailscale_whitelisted"])
+        self.assertTrue(parsed["lockscreen_disabled"])
+        self.assertEqual(parsed["android_version"], "14")
+
+        # Verify null/empty fields are omitted cleanly
+        legacy = parse_device_settings_output("protect_batt=null\nadb_wifi=null\nandroid=8.1.0\n")
+        self.assertNotIn("protect_battery", legacy)
+        self.assertNotIn("adb_wifi_enabled", legacy)
+        self.assertEqual(legacy["android_version"], "8.1.0")
+
+        # Preserving last known settings when a device goes offline
+        self.store.update_device_health("phone-main", {"adb_online": True, "settings": parsed})
+        from unittest.mock import patch
+        with patch("phone_agora.web.list_adb_devices", return_value=[]):
+            DashboardAdb(self.store).refresh()
+        dev = [d for d in self.store.list_devices() if d["id"] == "phone-main"][0]
+        self.assertFalse(dev["health"]["adb_online"])
+        self.assertEqual(dev["health"]["settings"]["screen_off_timeout_ms"], 600000)
 
 
 if __name__ == "__main__":

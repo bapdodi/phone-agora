@@ -11,7 +11,7 @@ from datetime import datetime
 from threading import Event
 from typing import Any
 
-from .adb import list_adb_devices, probe_device_health
+from .adb import DEFAULT_COMMAND_TIMEOUT, execute_adb, list_adb_devices, probe_device_health
 from .mcp_server import run_mcp_stdio
 from .notifications import ReservationWorker
 from .store import AgoraStore
@@ -92,6 +92,28 @@ def _print_board(board: dict[str, Any]) -> None:
         else:
             status_line = "IDLE"
         print(f"- {d['id']} ({d['serial']}, {d['label']}, tags=[{tags}]){h_str}: {status_line}")
+        settings = health.get("settings") or {}
+        if settings:
+            s_parts = []
+            if "android_version" in settings:
+                s_parts.append(f"Android {settings['android_version']}")
+            if "screen_off_timeout_ms" in settings:
+                ms = settings["screen_off_timeout_ms"]
+                s_parts.append(f"timeout={ms // 60000}m" if ms >= 60000 and ms % 60000 == 0 else f"timeout={ms // 1000}s")
+            if "stay_on_while_plugged_in" in settings:
+                s_parts.append(f"stay_on={settings['stay_on_while_plugged_in']}")
+            if "protect_battery" in settings:
+                s_parts.append(f"protect={'ON' if settings['protect_battery'] else 'OFF'}")
+            if "adaptive_fast_charging" in settings:
+                s_parts.append(f"fast_chg={'ON' if settings['adaptive_fast_charging'] else 'OFF'}")
+            if "aod_mode" in settings:
+                s_parts.append(f"AOD={'ON' if settings['aod_mode'] else 'OFF'}")
+            if "adb_wifi_enabled" in settings:
+                s_parts.append(f"adb_wifi={'ON' if settings['adb_wifi_enabled'] else 'OFF'}")
+            if "doze_deep" in settings:
+                s_parts.append(f"doze={settings['doze_deep']}")
+            if s_parts:
+                print(f"    -> settings: {' | '.join(s_parts)}")
         for r in d.get("upcoming_reservations") or []:
             when = _fmt_ts(r["start_at"]) if r["mode"] == "scheduled" else r["mode"]
             print(f"    -> res#{r['id']} [{r['priority']}/{when}] {r['requester']}: {r['purpose']}")
@@ -197,10 +219,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp_say.add_argument("--kind", choices=["chat", "request_yield", "eta", "handoff", "alert"], default="chat")
     sp_say.add_argument("body")
 
-    sp_inbox = sub.add_parser("inbox", help="List recent messages on the board")
+    sp_inbox = sub.add_parser("inbox", help="Show an agent's inbox or list recent board messages")
+    sp_inbox.add_argument("--agent")
     sp_inbox.add_argument("--device")
     sp_inbox.add_argument("--for", dest="recipient")
-    sp_inbox.add_argument("--limit", type=int, default=20)
+    sp_inbox.add_argument("--limit", type=int)
+    sp_inbox.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    sp_adb = sub.add_parser(
+        "adb", help="Run ADB on a leased device", allow_abbrev=False,
+        usage="%(prog)s DEVICE --owner OWNER [--token TOKEN] [--timeout SEC] -- ADB_ARGS...",
+    )
+    sp_adb.add_argument("device")
+    sp_adb.add_argument("--owner", required=True)
+    sp_adb.add_argument("--token")
+    sp_adb.add_argument("--timeout", type=float, default=DEFAULT_COMMAND_TIMEOUT)
 
     sp_ack = sub.add_parser("ack", help="Acknowledge messages by ID")
     sp_ack.add_argument("--agent", required=True)
@@ -216,6 +249,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dev_add.add_argument("--tags", default="", help="Comma-separated capability/account tags")
     sp_dev_add.add_argument("--notes", default="")
 
+    sp_dev_hygiene = dev_sub.add_parser("hygiene", help="Replace the device's hygiene configuration")
+    sp_dev_hygiene.add_argument("device")
+    sp_dev_hygiene.add_argument("hygiene", help="JSON object, or '{}' to clear the configuration")
+    sp_dev_reset = dev_sub.add_parser("reset", help="Run configured hygiene on an idle device")
+    sp_dev_reset.add_argument("device")
+
     sp_dev_sync = dev_sub.add_parser("sync", help="Auto-discover connected ADB devices and probe health")
     sp_dev_sync.add_argument("--no-probe", action="store_true")
 
@@ -224,17 +263,44 @@ def build_parser() -> argparse.ArgumentParser:
     sp_serve = sub.add_parser("serve", help="Run Web Dashboard & REST API server")
     sp_serve.add_argument("--host", default="127.0.0.1")
     sp_serve.add_argument("--port", type=int, default=7788)
-    sp_serve.add_argument("--no-adb", action="store_true", help="Disable ADB polling and sync")
+    sp_serve.add_argument("--no-adb", action="store_true", help="Disable all server-side ADB operations")
+    sp_serve.add_argument("--api-token", default=os.environ.get("PHONE_AGORA_API_TOKEN"),
+                          help="Protect /api and /mcp with a Bearer token (defaults to $PHONE_AGORA_API_TOKEN)")
     sub.add_parser("worker", help="Run reservation expiry and ready notifications without the dashboard")
 
-    sub.add_parser("mcp", help="Run MCP (Model Context Protocol) stdio server")
+    sp_mcp = sub.add_parser("mcp", help="Run MCP (Model Context Protocol) stdio server")
+    sp_mcp.add_argument("--no-adb", action="store_true", help="Disable all MCP ADB operations")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, remaining = parser.parse_known_args(argv)
+    if remaining and args.cmd != "adb":
+        parser.error("unrecognized arguments: " + " ".join(remaining))
     store = AgoraStore(args.db)
+
+    if args.cmd == "adb":
+        if remaining[:1] == ["--"]:
+            remaining = remaining[1:]
+        if not remaining:
+            parser.error("adb requires a command")
+        verified = store.verify_lease(args.device, args.owner, args.token)
+        if not verified["ok"]:
+            print(f"ADB lease check failed for {args.device}: {verified['reason']}", file=sys.stderr)
+            return 1
+        try:
+            proc = execute_adb(verified["device"]["serial"], remaining, timeout=args.timeout)
+        except (ValueError, OverflowError) as exc:
+            print(f"ADB: {exc}", file=sys.stderr)
+            return 2
+        for stream, output in ((sys.stdout, proc.stdout), (sys.stderr, proc.stderr)):
+            if hasattr(stream, "buffer"):
+                stream.buffer.write(output)
+                stream.buffer.flush()
+            else:
+                stream.write(output.decode("utf-8", errors="replace"))
+        return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 
     if args.cmd in ("board", "status"):
         if args.sync:
@@ -266,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     if res["ok"]:
                         print(f"CLAIMED {res['device']['id']} ({res['device']['serial']}) token={res['lease']['token']}")
+                        if "hygiene" in res:
+                            print(f"Hygiene: {res['hygiene']['status']}", file=sys.stderr)
                     else:
                         print(f"UNAVAILABLE: {json.dumps(res, ensure_ascii=False)}", file=sys.stderr)
                 return 0 if res["ok"] else 1
@@ -341,7 +409,30 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ok"] else 1
 
     if args.cmd == "inbox":
-        msgs = store.list_messages(device_ref=args.device, recipient=args.recipient, limit=args.limit)
+        if args.agent is not None:
+            if args.device or args.recipient:
+                parser.error("inbox --agent cannot be combined with --device or --for")
+            try:
+                inbox = store.get_inbox(args.agent, args.limit if args.limit is not None else 25)
+            except ValueError as exc:
+                parser.error(str(exc))
+            if args.json:
+                print(json.dumps(inbox, ensure_ascii=False, indent=2))
+                return 0
+            print(f"Inbox for {args.agent} at {_fmt_ts(inbox['timestamp'])}")
+            for lease in inbox["active_leases"]:
+                yield_status = " · yield requested" if lease["should_yield"] else ""
+                print(f"Lease {lease['device_id']} · expires {_fmt_ts(lease['expires_at'])}{yield_status}")
+            for state in ("ready", "waiting"):
+                for reservation in inbox[f"{state}_reservations"]:
+                    devices = ", ".join(reservation.get("claimable_device_ids", []))
+                    target = devices or reservation["device_id"] or ", ".join(reservation["required_tags"]) or "any device"
+                    print(f"{state.capitalize()} reservation #{reservation['id']} · {target} · {reservation['purpose']}")
+            msgs = inbox["unread_messages"]
+        else:
+            msgs = store.list_messages(
+                device_ref=args.device, recipient=args.recipient, limit=args.limit if args.limit is not None else 20,
+            )
         if args.json:
             print(json.dumps(msgs, ensure_ascii=False, indent=2))
         else:
@@ -355,6 +446,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "device":
+        if args.dev_cmd in ("hygiene", "reset"):
+            try:
+                res = (store.configure_hygiene(args.device, json.loads(args.hygiene))
+                       if args.dev_cmd == "hygiene" else store.reset_device(args.device))
+            except ValueError as exc:
+                parser.error(str(exc))
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res["ok"] else 1
+
         if args.dev_cmd == "add":
             tags = [t.strip() for t in args.tags.split(",") if t.strip()]
             dev = store.register_device(
@@ -380,7 +480,10 @@ def main(argv: list[str] | None = None) -> int:
             store, os.environ.get("PHONE_AGORA_READY_WEBHOOK"), os.environ.get("PHONE_AGORA_WEBHOOK_TOKEN"),
         )
         if args.cmd == "serve":
-            serve_http(store, host=args.host, port=args.port, worker=worker, enable_adb=not args.no_adb)
+            serve_http(
+                store, host=args.host, port=args.port, worker=worker,
+                enable_adb=not args.no_adb, api_token=args.api_token,
+            )
         else:
             try:
                 worker.run(Event())
@@ -389,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "mcp":
-        run_mcp_stdio(store)
+        run_mcp_stdio(store, enable_adb=not args.no_adb)
         return 0
 
     return 1

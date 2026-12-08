@@ -6,13 +6,22 @@ flowchart LR
     MCP[MCP stdio] --> Store
     Browser --> HTTP[HTTP dashboard and JSON API]
     HTTP --> Store
-    HTTP --> ADB[ADB health probes]
+    HTTP --> MCP
+    HTTP --> ADB[ADB commands and health probes]
     Worker[Reservation worker] --> Store
     Store --> DB[(SQLite WAL on the host)]
     Worker --> Webhook[Optional ready webhook]
 ```
 
 The CLI, MCP server, dashboard, and worker share one local SQLite file. Write transactions use `BEGIN IMMEDIATE` so claims, reservation admission, expiry, and delivery attempts serialize across processes. The dashboard refreshes every five seconds and polls health for registered devices about every twenty seconds. Manual ADB sync can add newly connected devices. The CLI and MCP clients use the same store API.
+
+## ADB and HTTP access
+
+CLI and MCP ADB execution verifies a lease after expiring stale entries and uses its registered serial. The check applies when the command starts. Keep commands within the lease window. Direct access to ADB or the SQLite database carries operator privileges.
+
+Device hygiene lives in `devices.hygiene_json`. Opening an older database adds the column with an empty default. New-claim and release hooks run with a five-second ADB budget inside the lease transaction so a concurrent claim cannot overlap release cleanup. The lease operation still succeeds when ADB fails, and its response carries the outcome of the attempted hook. Renewals and automatic expirations skip hygiene. Explicit reset also holds the write transaction and requires an idle device.
+
+`POST /mcp` reuses the stdio dispatcher and returns 204 for notification-only requests. Optional Bearer authentication covers the dashboard API and HTTP MCP with one shared operator credential. The inbox computes ready reservations with the same idle-device selection and ordering as the notification worker.
 
 ## Scheduling
 

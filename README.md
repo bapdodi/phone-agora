@@ -78,11 +78,27 @@ For clients with an `mcpServers` configuration, use the absolute executable path
 
 For Codex CLI, the same executable and arguments can be registered with `codex mcp add phone-agora -- /absolute/path/to/.venv/bin/phone-agora mcp`. Set `PHONE_AGORA_DB` in the agent environment when using a custom path. Invoke `agora_board` for status, `agora_reserve` to book, and `agora_claim`, `agora_heartbeat`, and `agora_release` for the lease lifecycle. Use `agora_check_yield`, `agora_say`, and `agora_ack` for coordination.
 
+The dashboard server also exposes JSON-RPC over `POST /mcp` for single requests and batches.
+
+### Device commands and agent inbox
+
+```bash
+phone-agora adb phone-main --owner qa-agent --token "$LEASE_TOKEN" -- shell getprop ro.build.version.release
+phone-agora inbox --agent qa-agent --json
+phone-agora device hygiene phone-main '{"wake":true,"home":true,"on_release":true}'
+phone-agora device reset phone-main
+```
+
+- `phone-agora adb` and `agora_adb` check the active lease's owner and verify the lease token when supplied. The CLI forwards ADB stdout, stderr, and exit status. MCP returns `stdout`, `stderr`, and `exit_code`. Both default to a 30-second timeout.
+- The agent inbox combines active leases and yield flags, ready and waiting reservations, and unacknowledged direct and broadcast messages. Use `agora_inbox` or `GET /api/inbox?agent=qa-agent` for the same summary.
+- Hygiene configuration supports `wake`, `home`, `force_stop`, `clear_data`, `on_claim`, and `on_release`. Use `agora_configure_hygiene` or `POST /api/device-hygiene` with `device_id` and a `hygiene` object to replace the settings. `clear_data` erases the named apps' data. Hooks run on new claims or releases when enabled and report their outcome alongside the lease result. Run the saved actions on an idle device with **Reset**, `agora_reset_device`, or `POST /api/reset` with `device_id`.
+- Select **Screen** on a device card or request `GET /api/screenshot?device_id=phone-main` to capture a PNG. `phone-agora serve --no-adb` disables server-side ADB, including HTTP MCP and hygiene hooks.
+
 ## Running on a shared host
 
 Run the CLI, MCP processes, and dashboard on the same host with a common SQLite path. The default is `~/.local/share/phone-agora/agora.db`. Start `phone-agora worker` if you need automatic expiry and turn notices on a host without the dashboard. To deliver ready events to a webhook, set `PHONE_AGORA_READY_WEBHOOK` for the dashboard or worker and optionally `PHONE_AGORA_WEBHOOK_TOKEN`. See [delivery behavior and payload](docs/architecture.md#reservation-ready-webhooks).
 
-The HTTP dashboard and API trust the callers who can reach them and include force-release controls. Keep the default loopback binding for local use. For remote use, put them behind an authenticated proxy on a trusted network.
+Set `PHONE_AGORA_API_TOKEN` or use `phone-agora serve --api-token TOKEN` to require `Authorization: Bearer TOKEN` on `/api/*` and `/mcp`. The dashboard and `/healthz` remain public. The dashboard prompts for the token and stores it for the browser tab's session. The token grants shared operator access, including force release. Keep the default loopback binding for local use and use HTTPS on a trusted network for remote access.
 
 The [legacy devlock wrapper](scripts/devlock-compat.sh) helps existing loop runners migrate to leases.
 

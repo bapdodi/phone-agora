@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .adb import run_device_hygiene, validate_hygiene
+
 PRIORITY_RANK = {"normal": 1, "high": 2, "urgent": 3}
 VALID_PRIORITIES = set(PRIORITY_RANK)
 VALID_MODES = {"scheduled", "next_turn", "asap"}
@@ -102,6 +104,8 @@ class AgoraStore:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.executescript(
                 """
+                BEGIN IMMEDIATE;
+
                 CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY,
                     serial TEXT UNIQUE NOT NULL,
@@ -110,6 +114,7 @@ class AgoraStore:
                     tags_json TEXT NOT NULL DEFAULT '[]',
                     notes TEXT NOT NULL DEFAULT '',
                     status_json TEXT NOT NULL DEFAULT '{}',
+                    hygiene_json TEXT NOT NULL DEFAULT '{}',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -186,6 +191,8 @@ class AgoraStore:
                     ON messages(created_at DESC);
                 """
             )
+            if "hygiene_json" not in {row[1] for row in conn.execute("PRAGMA table_info(devices)")}:
+                conn.execute("ALTER TABLE devices ADD COLUMN hygiene_json TEXT NOT NULL DEFAULT '{}'")
             conn.commit()
         finally:
             conn.close()
@@ -244,6 +251,7 @@ class AgoraStore:
             "tags": _json_list(row["tags_json"]),
             "notes": row["notes"],
             "health": _json_dict(row["status_json"]),
+            "hygiene": _json_dict(row["hygiene_json"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -310,8 +318,11 @@ class AgoraStore:
         tags: list[str] | None = None,
         notes: str | None = None,
         health: dict[str, Any] | None = None,
+        hygiene: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Insert or update a managed Android device."""
+        if hygiene is not None:
+            validate_hygiene(hygiene)
         now = time.time()
         dev_id = device_id or serial
         with self._tx(write=True) as conn:
@@ -325,10 +336,11 @@ class AgoraStore:
                 new_tags = tags if tags is not None else _json_list(existing["tags_json"])
                 new_notes = notes if notes is not None else existing["notes"]
                 new_health = health if health is not None else _json_dict(existing["status_json"])
+                hygiene_json = json.dumps(hygiene) if hygiene is not None else existing["hygiene_json"]
                 conn.execute(
                     """
                     UPDATE devices
-                    SET serial = ?, label = ?, kind = ?, tags_json = ?, notes = ?, status_json = ?, updated_at = ?
+                    SET serial = ?, label = ?, kind = ?, tags_json = ?, notes = ?, status_json = ?, hygiene_json = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -338,6 +350,7 @@ class AgoraStore:
                         json.dumps(new_tags, ensure_ascii=False),
                         new_notes,
                         json.dumps(new_health, ensure_ascii=False),
+                        hygiene_json,
                         now,
                         existing["id"],
                     ),
@@ -346,8 +359,8 @@ class AgoraStore:
             else:
                 conn.execute(
                     """
-                    INSERT INTO devices(id, serial, label, kind, tags_json, notes, status_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO devices(id, serial, label, kind, tags_json, notes, status_json, hygiene_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         dev_id,
@@ -357,6 +370,7 @@ class AgoraStore:
                         json.dumps(tags or [], ensure_ascii=False),
                         notes or "",
                         json.dumps(health or {}, ensure_ascii=False),
+                        json.dumps(hygiene or {}),
                         now,
                         now,
                     ),
@@ -396,6 +410,77 @@ class AgoraStore:
             rows = conn.execute("SELECT * FROM devices ORDER BY id ASC").fetchall()
             return [self._row_to_device(r) for r in rows]
 
+    def get_device(self, device_ref: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            device = self._resolve_device_row(conn, device_ref)
+            return self._row_to_device(device) if device else None
+
+    def configure_hygiene(self, device_ref: str, hygiene: dict[str, Any]) -> dict[str, Any]:
+        """Replace the device's hygiene configuration. An empty object clears it."""
+        validate_hygiene(hygiene)
+        with self._tx(write=True) as conn:
+            dev = self._resolve_device_row(conn, device_ref)
+            if not dev:
+                return {"ok": False, "reason": "device_not_found"}
+            updated_at = time.time()
+            conn.execute(
+                "UPDATE devices SET hygiene_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(hygiene), updated_at, dev["id"]),
+            )
+            return {"ok": True, "device": {**self._row_to_device(dev), "hygiene": hygiene, "updated_at": updated_at}}
+
+    @staticmethod
+    def _apply_hygiene(device: sqlite3.Row, hygiene: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return run_device_hygiene(device["serial"], hygiene)
+        except ValueError as exc:
+            return {"ok": False, "status": "invalid_configuration", "error": str(exc)}
+
+    def reset_device(self, device_ref: str, *, enable_adb: bool = True) -> dict[str, Any]:
+        """Run the configured actions while the device is idle."""
+        if not enable_adb:
+            return {"ok": False, "reason": "adb_disabled"}
+        with self._tx(write=True) as conn:
+            self._expire_stale(conn)
+            dev = self._resolve_device_row(conn, device_ref)
+            if not dev:
+                return {"ok": False, "reason": "device_not_found"}
+            active = conn.execute(
+                "SELECT 1 FROM leases WHERE device_id = ? AND status = 'active'", (dev["id"],),
+            ).fetchone()
+            if active:
+                return {"ok": False, "reason": "active_lease"}
+            hygiene = self._apply_hygiene(dev, _json_dict(dev["hygiene_json"]))
+            result = {"ok": hygiene["ok"], "device_id": dev["id"], "hygiene": hygiene}
+            if not hygiene["ok"]:
+                result["reason"] = "hygiene_failed"
+            return result
+
+    def verify_lease(
+        self, device_ref: str, owner: str, token: str | None = None, *, require_token: bool = False,
+    ) -> dict[str, Any]:
+        """Check lease ownership and optionally require proof via its token."""
+        with self._tx(write=True) as conn:
+            self._expire_stale(conn)
+            dev = self._resolve_device_row(conn, device_ref)
+            if not dev:
+                return {"ok": False, "reason": "device_not_found"}
+            lease = conn.execute(
+                "SELECT * FROM leases WHERE device_id = ? AND status = 'active' AND owner = ?",
+                (dev["id"], owner),
+            ).fetchone()
+            if not lease:
+                return {"ok": False, "reason": "no_active_lease"}
+            if token is None and require_token:
+                return {"ok": False, "reason": "token_required"}
+            if token is not None and (
+                not isinstance(token, str)
+                or not token.isascii()
+                or not secrets.compare_digest(token, lease["token"])
+            ):
+                return {"ok": False, "reason": "invalid_token"}
+            return {"ok": True, "device": self._row_to_device(dev), "lease": self._row_to_lease(lease)}
+
     def _device_matches_tags(self, device_tags: list[str], required_tags: list[str]) -> bool:
         if not required_tags:
             return True
@@ -433,6 +518,8 @@ class AgoraStore:
         pid: int = 0,
         eta_sec: int | None = None,
         reservation_id: int | None = None,
+        *,
+        enable_adb: bool = True,
     ) -> dict[str, Any]:
         """Claim an available device immediately if no conflicting lease/reservation blocks it."""
         tags_req = [t for t in (required_tags or []) if t.strip()]
@@ -558,13 +645,18 @@ class AgoraStore:
                     )
                 lease_row = conn.execute("SELECT * FROM leases WHERE id = ?", (lease_id,)).fetchone()
                 assert lease_row is not None
-                return {
+                result = {
                     "ok": True,
                     "renewed": False,
                     "device": self._row_to_device(dev),
                     "lease": self._row_to_lease(lease_row),
                     "claimed_reservation_id": matching_own_res["id"] if matching_own_res else None,
                 }
+                hygiene = result["device"]["hygiene"]
+                if enable_adb and hygiene.get("on_claim"):
+                    # Keep the lease transition and bounded hook serialized across processes.
+                    result["hygiene"] = self._apply_hygiene(dev, hygiene)
+                return result
 
             return {
                 "ok": False,
@@ -631,6 +723,8 @@ class AgoraStore:
         token: str | None = None,
         force: bool = False,
         lease_id: int | None = None,
+        *,
+        enable_adb: bool = True,
     ) -> dict[str, Any]:
         now = time.time()
         with self._tx(write=True) as conn:
@@ -673,13 +767,19 @@ class AgoraStore:
                     (dev["id"], owner if not force else f"{owner} (force)", handoff_note, now),
                 )
 
-            next_waiting = self._next_for_device(self._ordered_pending_reservations(conn), dev, now)
-            return {
+            result = {
                 "ok": True,
                 "device_id": dev["id"],
                 "released_owner": lease["owner"],
-                "next_reservation": self._row_to_reservation(next_waiting) if next_waiting else None,
             }
+            hygiene = _json_dict(dev["hygiene_json"])
+            if enable_adb and hygiene.get("on_release"):
+                result["hygiene"] = self._apply_hygiene(dev, hygiene)
+                now = time.time()
+                self._expire_stale(conn, now)
+            next_waiting = self._next_for_device(self._ordered_pending_reservations(conn), dev, now)
+            result["next_reservation"] = self._row_to_reservation(next_waiting) if next_waiting else None
+            return result
 
     def _next_for_device(
         self, pending: list[sqlite3.Row], device: sqlite3.Row, now: float,
@@ -900,46 +1000,52 @@ class AgoraStore:
             if not dev:
                 return {"ok": False, "reason": "device_not_found", "should_yield": False}
 
-            waiting_res: list[dict[str, Any]] = []
-            for res in self._ordered_pending_reservations(conn):
-                if res["requester"] == owner:
-                    continue
-                if not self._reservation_matches_device(res, dev):
-                    continue
-                if res["mode"] == "scheduled":
-                    if res["start_at"] is not None and res["start_at"] <= (now + lookahead_sec):
-                        waiting_res.append(self._row_to_reservation(res))
-                else:
+            return self._yield_status(conn, dev, owner, now, lookahead_sec, self._ordered_pending_reservations(conn))
+
+    def _yield_status(
+        self, conn: sqlite3.Connection, dev: sqlite3.Row, owner: str, now: float,
+        lookahead_sec: int, pending: list[sqlite3.Row],
+    ) -> dict[str, Any]:
+        waiting_res: list[dict[str, Any]] = []
+        for res in pending:
+            if res["requester"] == owner:
+                continue
+            if not self._reservation_matches_device(res, dev):
+                continue
+            if res["mode"] == "scheduled":
+                if res["start_at"] is not None and res["start_at"] <= (now + lookahead_sec):
                     waiting_res.append(self._row_to_reservation(res))
+            else:
+                waiting_res.append(self._row_to_reservation(res))
 
-            # Unacknowledged yield requests directed to this device or owner
-            msgs = conn.execute(
-                """
-                SELECT * FROM messages
-                WHERE kind = 'request_yield'
-                  AND sender != ?
-                  AND (device_id = ? OR device_id = 'global')
-                  AND (recipient = 'all' OR recipient = ?)
-                  AND created_at >= ?
-                ORDER BY created_at DESC
-                LIMIT 20
-                """,
-                (owner, dev["id"], owner, now - 1800),
-            ).fetchall()
-            unacked = [
-                self._row_to_message(m)
-                for m in msgs
-                if owner not in _json_list(m["ack_by_json"])
-            ]
+        # Unacknowledged yield requests directed to this device or owner
+        msgs = conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE kind = 'request_yield'
+              AND sender != ?
+              AND (device_id = ? OR device_id = 'global')
+              AND (recipient = 'all' OR recipient = ?)
+              AND created_at >= ?
+            ORDER BY created_at DESC
+            LIMIT 20
+            """,
+            (owner, dev["id"], owner, now - 1800),
+        ).fetchall()
+        unacked = [
+            self._row_to_message(m)
+            for m in msgs
+            if owner not in _json_list(m["ack_by_json"])
+        ]
 
-            should_yield = bool(waiting_res or unacked)
-            return {
-                "ok": True,
-                "device_id": dev["id"],
-                "should_yield": should_yield,
-                "waiting_reservations": waiting_res,
-                "yield_requests": unacked,
-            }
+        should_yield = bool(waiting_res or unacked)
+        return {
+            "ok": True,
+            "device_id": dev["id"],
+            "should_yield": should_yield,
+            "waiting_reservations": waiting_res,
+            "yield_requests": unacked,
+        }
 
     def post_message(
         self,
@@ -1012,24 +1118,82 @@ class AgoraStore:
             ).fetchall()
             return [self._row_to_message(r) for r in rows]
 
+    def _ready_turns(
+        self, conn: sqlite3.Connection, pending: list[sqlite3.Row], now: float,
+    ) -> Iterator[tuple[sqlite3.Row, sqlite3.Row]]:
+        idle = conn.execute(
+            """
+            SELECT d.* FROM devices d WHERE NOT EXISTS
+                (SELECT 1 FROM leases l WHERE l.device_id = d.id AND l.status = 'active')
+            ORDER BY d.id
+            """
+        )
+        for device in idle:
+            row = self._next_for_device(pending, device, now)
+            if row is not None and (row["mode"] != "scheduled" or row["start_at"] <= now):
+                yield device, row
+
+    def get_inbox(self, agent: str, message_limit: int = 25) -> dict[str, Any]:
+        """Return one agent's leases, reservation turns and unread messages."""
+        if not isinstance(agent, str) or not agent.strip():
+            raise ValueError("agent must be a nonempty string")
+        limit = max(1, min(200, int(message_limit)))
+        with self._tx(write=True) as conn:
+            now = time.time()
+            self._expire_stale(conn, now)
+            pending = self._ordered_pending_reservations(conn)
+            active = conn.execute(
+                "SELECT * FROM leases WHERE status = 'active' AND owner = ? ORDER BY device_id", (agent,),
+            ).fetchall()
+            leases = []
+            for row in active:
+                device = self._resolve_device_row(conn, row["device_id"])
+                assert device is not None
+                status = self._yield_status(conn, device, agent, now, 300, pending)
+                lease = self._row_to_lease(row)
+                lease.pop("token")
+                lease["should_yield"] = status["should_yield"]
+                leases.append(lease)
+
+            ready_devices: dict[int, list[str]] = {}
+            for device, row in self._ready_turns(conn, pending, now):
+                if row["requester"] == agent:
+                    ready_devices.setdefault(row["id"], []).append(device["id"])
+            ready, waiting = [], []
+            for row in pending:
+                if row["requester"] != agent:
+                    continue
+                reservation = self._row_to_reservation(row)
+                if row["id"] in ready_devices:
+                    ready.append({**reservation, "claimable_device_ids": ready_devices[row["id"]]})
+                else:
+                    waiting.append(reservation)
+
+            unread = []
+            for row in conn.execute(
+                "SELECT * FROM messages WHERE recipient IN (?, 'all') ORDER BY id DESC", (agent,),
+            ):
+                if agent not in _json_list(row["ack_by_json"]):
+                    unread.append(self._row_to_message(row))
+                    if len(unread) == limit:
+                        break
+            return {
+                "agent": agent,
+                "timestamp": now,
+                "active_leases": leases,
+                "ready_reservations": ready,
+                "waiting_reservations": waiting,
+                "unread_messages": unread,
+            }
+
     def maintenance_tick(self) -> None:
         """Expire stale state and record the first time a pending turn is claimable."""
         with self._tx(write=True) as conn:
             now = time.time()
             self._expire_stale(conn, now)
             pending = self._ordered_pending_reservations(conn)
-            idle = conn.execute(
-                """
-                SELECT d.* FROM devices d WHERE NOT EXISTS
-                    (SELECT 1 FROM leases l WHERE l.device_id = d.id AND l.status = 'active')
-                ORDER BY d.id
-                """
-            )
             seen: set[int] = set()
-            for device in idle:
-                row = self._next_for_device(pending, device, now)
-                if row is None or (row["mode"] == "scheduled" and row["start_at"] > now):
-                    continue
+            for device, row in self._ready_turns(conn, pending, now):
                 res_id = row["id"]
                 if res_id in seen:
                     continue

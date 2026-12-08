@@ -61,9 +61,23 @@ phone-agora cancel RESERVATION_ID --who qa-agent --series
 
 MCP 클라이언트에 `phone-agora mcp`를 등록합니다. 여러 에이전트와 대시보드에서 같은 DB를 사용하려면 같은 호스트에서 실행하고 `PHONE_AGORA_DB`에 동일한 절대 경로를 지정합니다. 기본 DB는 `~/.local/share/phone-agora/agora.db`입니다. [클라이언트 설정 예시](README.md#mcp)
 
+대시보드 서버의 `POST /mcp`도 단일 요청과 배치 JSON-RPC 요청을 받습니다.
+
+```bash
+phone-agora adb phone-main --owner qa-agent --token "$LEASE_TOKEN" -- shell getprop ro.build.version.release
+phone-agora inbox --agent qa-agent --json
+phone-agora device hygiene phone-main '{"wake":true,"home":true,"on_release":true}'
+phone-agora device reset phone-main
+```
+
+- CLI의 `adb`와 MCP의 `agora_adb`는 기기 임대가 유효하고 소유자가 일치하는지 확인합니다. 토큰을 전달하면 함께 검사합니다.
+- `inbox --agent`, `agora_inbox`, `GET /api/inbox?agent=qa-agent`로 사용 중인 기기와 양보 여부, 사용 가능한 예약과 대기 중인 예약, 읽지 않은 메시지를 확인합니다.
+- 기기별 정리 설정은 `wake`, `home`, `force_stop`, `clear_data`, `on_claim`, `on_release`를 지원합니다. `agora_configure_hygiene` 또는 `POST /api/device-hygiene`에 `device_id`와 `hygiene`을 보내 설정을 교체합니다. `clear_data`는 지정한 앱의 데이터를 삭제합니다. 빈 기기에서 **Reset**, `agora_reset_device`, 또는 `POST /api/reset`으로 설정된 작업을 실행할 수 있습니다.
+- 기기 카드의 **Screen** 또는 `GET /api/screenshot?device_id=phone-main`으로 PNG 화면을 가져옵니다. `serve --no-adb`는 HTTP MCP와 자동 정리 작업을 포함한 서버의 ADB 기능을 끕니다.
+
 대시보드를 실행하면 임대와 예약 만료 처리 및 차례 알림도 함께 동작합니다. 웹 없이 실행하려면 `phone-agora worker`를 사용하세요. `PHONE_AGORA_READY_WEBHOOK`을 대시보드 또는 워커에 설정하면 차례가 온 예약을 외부 자동화로 전달할 수 있습니다. [웹훅 이벤트 형식](docs/architecture.md#reservation-ready-webhooks)
 
-웹 API는 신뢰된 호출자를 전제로 하며 강제 반납 기능을 제공합니다. 원격 공유 시에는 신뢰된 네트워크에서 인증 프록시 뒤에 배치하세요.
+`PHONE_AGORA_API_TOKEN` 또는 `serve --api-token TOKEN`을 설정하면 `/api/*`와 `/mcp`에 `Authorization: Bearer TOKEN`이 필요합니다. 대시보드와 `/healthz`는 계속 열 수 있습니다. 대시보드에 입력한 토큰은 탭 세션에 저장됩니다. 토큰에는 강제 반납을 포함한 운영 권한이 있으므로 원격에서는 신뢰된 네트워크와 HTTPS를 사용하세요.
 
 ## 개발
 
